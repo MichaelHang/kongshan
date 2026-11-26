@@ -1,0 +1,680 @@
+@preconcurrency import AppKit
+import Combine
+import Foundation
+import KongshanCore
+import MediaPlayer
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// 封面飞行的坐标空间：主页黑胶与唱片架卡片都在 root 的这个名字下上报 frame。
+enum CoverFlightSpace {
+    static let name = "kongshanFlight"
+}
+
+/// 一次封面飞行：从唱片架卡片封面飞到主页黑胶封面。坐标均在 root 坐标系。
+struct CoverFlight: Equatable {
+    let id = UUID()
+    let from: CGRect
+    let to: CGRect
+    let coverURL: URL?
+}
+
+/// 空山 的全部状态。刻意比空山的 AppModel 小得多：只有「听」和
+/// 「选一张唱片」两件事。扫描/元数据/转码全部交给 KongshanCore。
+@MainActor
+final class KongshanModel: ObservableObject {
+    let library: LibraryStore
+    let engine: PlayerEngine
+
+    @Published private(set) var tracks: [Track] = []
+    @Published private(set) var currentTrack: Track?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var position: TimeInterval = 0
+    @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var queue = PlaybackQueue(trackIDs: [])
+    @Published private(set) var ambientColor: Color = KongshanTheme.glow
+    @Published private(set) var isScanning = false
+    /// 音量 0...1，改动时同步到引擎并持久化到 settings。
+    @Published private(set) var volume: Double = 0.8
+    @Published var shelfQuery = ""
+    @Published var showsShelf = false
+    /// 唱片架的浏览模式与进入的分组提升到 model：浮层关闭时视图会销毁，
+    /// 状态留在 @State 里会丢失，重开就退回「歌曲」。
+    @Published var shelfMode: ShelfBrowseMode = .songs
+    @Published var shelfGroupID: String?
+    @Published var statusMessage: String?
+    /// 当前曲目的歌词。只解析本地同名 .lrc / 手动导入，不联网。
+    @Published private(set) var activeLyrics: Lyrics?
+    /// 唱片架选歌后的封面飞行；非 nil 时根视图叠一层临时封面从起点飞到黑胶。
+    @Published var coverFlight: CoverFlight?
+    /// 主页黑胶中心的封面在 root 坐标系里的 frame，由 VinylView 持续上报。
+    /// 必须 @Published：歌词异步解析完黑胶会左移/右移，飞行终点要跟着实时走，
+    /// 否则用点选瞬间的快照会在歌词状态切换时飞到旧位置。
+    @Published var vinylCoverFrame: CGRect = .zero
+
+    /// 音频引擎只认原生格式；FLAC/APE 等交给空山已有的转码队列。
+    private let transcode: TranscodeQueue
+    private let lyricsService: LyricsService
+    private var lyricsTask: Task<Void, Never>?
+    private var lyricsTrackID: UUID?
+    private var preparingID: UUID?
+    private var cancellables = Set<AnyCancellable>()
+    private var statusTask: Task<Void, Never>?
+    private var keyMonitor: Any?
+    private var didStart = false
+    /// 系统媒体层桥接（控制中心、耳机线控、键盘媒体键）。懒加载以便持有 self。
+    private lazy var mediaSession = SystemMediaSession(model: self)
+
+    /// 供 App/窗口控制器回调：展开主窗口、显示 Mini 卡片、退出。
+    var onShowMainWindow: (() -> Void)?
+    var onShowMiniCard: (() -> Void)?
+
+    init(directory: URL) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let library = LibraryStore(directory: directory)
+        library.load()
+        self.library = library
+        self.engine = PlayerEngine()
+
+        let transcodeRoot = directory.appendingPathComponent("transcode", isDirectory: true)
+        try? FileManager.default.createDirectory(at: transcodeRoot, withIntermediateDirectories: true)
+        self.transcode = TranscodeQueue(
+            cacheRoot: transcodeRoot,
+            ffmpeg: FFmpegLocator.find(customPath: library.settings.ffmpegPath)
+        )
+        let lyricsRoot = directory.appendingPathComponent("lyrics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: lyricsRoot, withIntermediateDirectories: true)
+        self.lyricsService = LyricsService(cache: LyricsCache(directory: lyricsRoot))
+
+        restoreSession()
+        volume = library.settings.volume
+        engine.setVolume(Float(volume))
+        observeEngine()
+        installKeyMonitor()
+        mediaSession.activate()
+    }
+
+    deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+    }
+
+    /// App 退出时清掉系统媒体信息，避免控制中心残留空山的播放卡片。
+    func shutdown() { mediaSession.deactivate() }
+
+    static func production() -> KongshanModel {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return KongshanModel(directory: base.appendingPathComponent("Kongshan", isDirectory: true))
+    }
+
+    /// 首帧后再增量扫描，避免启动阻塞。
+    func start() {
+        guard !didStart else { return }
+        didStart = true
+        // 恢复的曲目也要出现在控制中心，哪怕还没开始播放。
+        mediaSession.sync()
+        // 会话恢复只设置了界面上的唱片，这里把引擎也预载到同一首（不自动播放）。
+        Task { @MainActor [weak self] in self?.prepareRestoredTrack() }
+        guard !library.index.folders.isEmpty else { return }
+        Task { await rescan() }
+    }
+
+    /// 让引擎加载的曲目与唱片架高亮的唱片始终是同一张。
+    /// 非原生格式且没有现成缓存时不阻塞启动，点播放时走 start() 转码。
+    private func prepareRestoredTrack() {
+        guard let track = currentTrack, !track.isMissing else { return }
+        let url: URL?
+        if AudioFormatSupport.isNative(track.url) {
+            url = track.url
+        } else {
+            url = transcode.cachedURL(for: track)
+        }
+        guard let url else {
+            engine.unload()
+            return
+        }
+        // load() 内部会把引擎进度归零，且 @Published 的 sink 是异步回写的，
+        // 所以必须在加载前把会话里保存的位置取出来。
+        let savedPosition = position
+        do {
+            try engine.load(url: url)
+            if savedPosition > 0 { engine.seek(to: savedPosition) }
+        } catch {
+            engine.unload()
+        }
+    }
+
+    // MARK: - Derived
+
+    var displayPosition: TimeInterval { engine.duration > 0 ? engine.position : position }
+    var displayDuration: TimeInterval {
+        engine.duration > 0 ? engine.duration : (currentTrack?.duration ?? 0)
+    }
+    var progress: Double {
+        guard displayDuration > 0 else { return 0 }
+        return min(max(displayPosition / displayDuration, 0), 1)
+    }
+
+    /// 只有解析出非空歌词才切成左右分栏；其余曲目一律保持居中现状。
+    var hasLyrics: Bool {
+        guard let lyrics = activeLyrics, !lyrics.lines.isEmpty else { return false }
+        return lyrics.isSynced || displayDuration > 0
+    }
+
+    /// 当前句及其上下文，最多 4 行：上一句、当前句、下一句、再下一句。
+    /// 无时间戳的纯文本歌词按播放比例推进。
+    var lyricWindow: [(text: String, style: Int)] {
+        guard let lyrics = activeLyrics, hasLyrics else { return [] }
+        let lines = lyrics.lines
+        let current: Int
+        if lyrics.isSynced {
+            current = lyrics.index(at: displayPosition).map { max(0, $0) } ?? 0
+        } else {
+            current = min(lines.count - 1, Int(progress * Double(lines.count)))
+        }
+        // 固定 4 个槽位：上一句 / 当前句 / 下一句 / 再下一句。
+        // 当前句永远落在第 2 行，不会因切到开头几行而上下跳动。
+        return (0..<4).map { slot in
+            let index = current - 1 + slot
+            let text = index >= 0 && index < lines.count ? lines[index].text : ""
+            return (text: text, style: slot)
+        }
+    }
+
+    /// 唱片架展示的唱片。搜索为空时全部；命中后按曲名/艺人/专辑过滤。
+    var shelfTracks: [Track] {
+        let query = shelfQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return tracks }
+        return tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(query)
+                || $0.artist.localizedCaseInsensitiveContains(query)
+                || $0.album.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    // MARK: - Import
+
+    func promptImport() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "导入"
+        panel.message = "选择包含音乐的文件夹"
+        panel.begin { [weak self] response in
+            guard response == .OK else { return }
+            Task { @MainActor [weak self] in
+                await self?.importFolders(panel.urls)
+            }
+        }
+    }
+
+    /// Finder 拖入的文件/文件夹：取其所在文件夹导入（曲库是文件夹级的）。
+    func importDropped(_ urls: [URL]) {
+        let manager = FileManager.default
+        let folders = urls.compactMap { url -> URL? in
+            var isDirectory: ObjCBool = false
+            guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
+            return isDirectory.boolValue ? url : url.deletingLastPathComponent()
+        }
+        let unique = Array(Set(folders.map(\.standardizedFileURL)))
+        guard !unique.isEmpty else { return }
+        Task { await importFolders(unique) }
+    }
+
+    func importFolders(_ urls: [URL]) async {
+        guard !isScanning else { return }
+        isScanning = true
+        defer { isScanning = false }
+        var added = 0
+        for url in urls {
+            let report = await library.addFolder(url)
+            added += report.added
+        }
+        refreshLibrary()
+        say(added > 0 ? "已放入 \(added) 首" : "没有发现新的音乐")
+    }
+
+    func rescan() async {
+        guard !isScanning else { return }
+        isScanning = true
+        defer { isScanning = false }
+        let report = await library.rescan()
+        refreshLibrary()
+        if report.added > 0 { say("已放入 \(report.added) 首") }
+    }
+
+    private func refreshLibrary() {
+        tracks = library.index.tracks
+        guard let id = currentTrack?.id,
+              let updated = tracks.first(where: { $0.id == id }) else { return }
+        currentTrack = updated
+    }
+
+    // MARK: - Playback
+
+    func play(track: Track) {
+        guard !track.isMissing else { say("《\(track.title)》文件缺失"); return }
+        if currentTrack?.id == track.id {
+            togglePlayPause()
+            return
+        }
+        if let index = tracks.firstIndex(where: { $0.id == track.id }) {
+            var updated = queue
+            updated.replace(with: tracks.map(\.id), startAt: index)
+            queue = updated
+        }
+        start(track)
+        saveSession()
+    }
+
+    /// 唱片架点选：先起播，再让封面从点中的位置飞到主页黑胶，最后收起浮层。
+    /// - parameter originFrame: 被点卡片封面在 root 坐标系里的 frame，nil 时不做飞行动画。
+    func selectFromShelf(_ track: Track, originFrame: CGRect? = nil) {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduceMotion, let from = originFrame, from != .zero, vinylCoverFrame != .zero {
+            coverFlight = CoverFlight(from: from, to: vinylCoverFrame,
+                                      coverURL: artworkURL(for: track))
+        } else {
+            coverFlight = nil
+        }
+        play(track: track)
+        withAnimation(.easeOut(duration: 0.22)) { showsShelf = false }
+    }
+
+    /// 飞行落位后由视图回调清除临时层。
+    func finishCoverFlight(_ id: UUID) {
+        guard coverFlight?.id == id else { return }
+        coverFlight = nil
+    }
+
+    /// 供系统媒体命令使用：只启动播放，不切换当前曲目。
+    func play() {
+        if engine.isPlaying { return }
+        togglePlayPause()
+    }
+
+    /// 供系统媒体命令使用：只暂停。
+    func pause() {
+        if engine.isPlaying { engine.pause() }
+    }
+
+    func togglePlayPause() {
+        if engine.isPlaying { engine.pause(); return }
+        guard let track = currentTrack else {
+            if let first = tracks.first { play(track: first) }
+            return
+        }
+        // 引擎里已经有文件才续播；否则完整加载当前这张唱片，
+        // 避免界面显示 A、引擎却空着或还是上一首 B。
+        if engine.hasLoadedFile { engine.play() }
+        else { start(track) }
+    }
+
+    func next() {
+        var updated = queue
+        var attempts = 0
+        while attempts < max(updated.trackIDs.count, 1) {
+            guard let id = updated.next() else { break }
+            attempts += 1
+            guard let track = tracks.first(where: { $0.id == id }) else { continue }
+            if !track.isMissing { queue = updated; start(track); saveSession(); return }
+        }
+    }
+
+    func previous() {
+        // 播放超过 3 秒时，上一首先回到本曲开头（播放器惯例）。
+        if displayPosition > 3 {
+            seek(to: 0)
+            return
+        }
+        var updated = queue
+        var attempts = 0
+        while attempts < max(updated.trackIDs.count, 1) {
+            guard let id = updated.previous() else { break }
+            attempts += 1
+            guard let track = tracks.first(where: { $0.id == id }) else { continue }
+            if !track.isMissing { queue = updated; start(track); saveSession(); return }
+        }
+    }
+
+    func seek(to time: TimeInterval) {
+        let clamped = min(max(time, 0), displayDuration)
+        if engine.duration > 0 {
+            engine.seek(to: clamped)
+        } else {
+            position = clamped
+        }
+        mediaSession.sync()
+    }
+
+    func setVolume(_ value: Double) {
+        let clamped = min(max(value, 0), 1)
+        volume = clamped
+        engine.setVolume(Float(clamped))
+        var settings = library.settings
+        settings.volume = clamped
+        library.settings = settings
+        library.saveSettings()
+    }
+
+    /// 一个按钮循环三态：列表循环 → 单曲循环 → 随机 → 回到列表循环（同原空山）。
+    /// 旧设置里残留的 .sequential 直接落到列表循环。
+    func toggleMode() {
+        let order: [PlaybackMode] = [.repeatAll, .repeatOne, .shuffle]
+        let next = order.firstIndex(of: queue.mode).map { order[($0 + 1) % order.count] } ?? .repeatAll
+        var updated = queue
+        updated.setMode(next)
+        queue = updated
+        saveSession()
+    }
+
+    private func start(_ track: Track) {
+        preparingID = track.id
+        currentTrack = track
+        refreshAmbient(for: track)
+        resolveLyrics(for: track)
+        // 切歌立刻换掉控制中心的曲目信息，不等引擎加载完成。
+        mediaSession.sync()
+
+        if AudioFormatSupport.isNative(track.url) {
+            prepareAndPlay(track, url: track.url)
+            return
+        }
+        if let cached = transcode.cachedURL(for: track) {
+            prepareAndPlay(track, url: cached)
+            return
+        }
+        guard let ffmpeg = FFmpegLocator.find(customPath: library.settings.ffmpegPath) else {
+            say("需要 FFmpeg 才能播放《\(track.title)》")
+            return
+        }
+        transcode.updateFFmpeg(ffmpeg)
+        engine.unload()
+        say("正在准备《\(track.title)》…")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await self.transcode.ensureCached(track)
+                guard self.preparingID == track.id else { return }
+                self.prepareAndPlay(track, url: url)
+            } catch {
+                self.say("无法准备《\(track.title)》")
+            }
+        }
+    }
+
+    private func prepareAndPlay(_ track: Track, url: URL) {
+        preparingID = nil
+        do {
+            try engine.load(url: url)
+        } catch {
+            say("无法播放《\(track.title)》")
+            return
+        }
+        engine.play()
+    }
+
+    // MARK: - Ambient
+
+    private func refreshAmbient(for track: Track) {
+        ambientColor = KongshanAmbient.color(for: library.artworkURL(for: track))
+    }
+
+    func artworkURL(for track: Track) -> URL? { library.artworkURL(for: track) }
+
+    // MARK: - Lyrics
+
+    /// 切歌先同步清空上一首的歌词，再异步找本地 .lrc / 手动导入。
+    /// 解析慢也不能让旧歌的词挂在新歌上；同曲目重复调用则保留现有歌词。
+    private func resolveLyrics(for track: Track) {
+        if lyricsTrackID != track.id {
+            activeLyrics = nil
+            lyricsTrackID = track.id
+        }
+        lyricsTask?.cancel()
+        let id = track.id
+        lyricsTask = Task { [weak self] in
+            let resolved = await self?.lyricsService.resolve(for: track)
+            guard let self, !Task.isCancelled else { return }
+            guard self.currentTrack?.id == id else { return }
+            self.activeLyrics = resolved?.lyrics
+        }
+    }
+
+    // MARK: - Observations
+
+    private func observeEngine() {
+        engine.$isPlaying
+            .sink { [weak self] playing in
+                Task { @MainActor [weak self] in
+                    self?.isPlaying = playing
+                    self?.mediaSession.sync()
+                }
+            }
+            .store(in: &cancellables)
+        engine.$position
+            .sink { [weak self] value in
+                Task { @MainActor [weak self] in
+                    self?.position = value
+                    self?.mediaSession.notePosition()
+                }
+            }
+            .store(in: &cancellables)
+        engine.$duration
+            .sink { [weak self] value in
+                Task { @MainActor [weak self] in
+                    self?.duration = value
+                    self?.mediaSession.sync()
+                }
+            }
+            .store(in: &cancellables)
+        engine.onFinish = { [weak self] in
+            Task { @MainActor [weak self] in self?.next() }
+        }
+    }
+
+    private func installKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            // NSEvent 不可跨 actor 传递，先拆成值类型。
+            let keyCode = event.keyCode
+            let characters = event.characters
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue
+            let consumed = MainActor.assumeIsolated {
+                self.handle(keyCode: keyCode, characters: characters, flags: flags)
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    /// 返回 true 表示快捷键已消费（不继续派发）。
+    private func handle(keyCode: UInt16, characters: String?, flags: UInt) -> Bool {
+        // 搜索框里打字不触发播放快捷键。
+        if let field = NSApp.keyWindow?.firstResponder,
+           field is NSTextField || field is NSTextView { return false }
+        let modifiers = NSEvent.ModifierFlags(rawValue: flags)
+
+        if modifiers.contains(.command) && characters == "k" {
+            showsShelf.toggle()
+            return true
+        }
+        if modifiers.contains(.command) && characters == "o" {
+            promptImport()
+            return true
+        }
+        if keyCode == 53 { // Esc
+            if showsShelf { showsShelf = false; return true }
+        }
+        if keyCode == 49 { // Space
+            togglePlayPause()
+            return true
+        }
+        if modifiers.contains(.command) && keyCode == 123 { previous(); return true }
+        if modifiers.contains(.command) && keyCode == 124 { next(); return true }
+        return false
+    }
+
+    // MARK: - Session & status
+
+    private func restoreSession() {
+        tracks = library.index.tracks
+        let settings = library.settings
+        var ids = settings.lastQueue.filter { id in tracks.contains { $0.id == id } }
+        if let id = settings.lastTrackID,
+           tracks.contains(where: { $0.id == id }), !ids.contains(id) {
+            ids.insert(id, at: 0)
+        }
+        let mode = PlaybackMode(rawValue: settings.playbackMode) ?? .repeatAll
+        let currentIndex = settings.lastTrackID.flatMap { ids.firstIndex(of: $0) } ?? 0
+        queue = PlaybackQueue(trackIDs: ids, currentIndex: currentIndex, mode: mode)
+        if let id = settings.lastTrackID, let track = tracks.first(where: { $0.id == id }) {
+            currentTrack = track
+            position = max(0, settings.lastPosition)
+            refreshAmbient(for: track)
+            resolveLyrics(for: track)
+        }
+    }
+
+    private func saveSession() {
+        var settings = library.settings
+        settings.lastQueue = queue.trackIDs
+        settings.lastTrackID = currentTrack?.id
+        settings.lastPosition = max(0, displayPosition)
+        settings.playbackMode = queue.mode.rawValue
+        library.settings = settings
+        library.saveSettings()
+    }
+
+    private func say(_ text: String) {
+        statusMessage = text
+        statusTask?.cancel()
+        statusTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.statusMessage = nil
+        }
+    }
+}
+
+/// 把空山接到 macOS 系统媒体层：
+/// - 往 Now Playing 中心写歌名/封面/进度，控制中心与锁屏就能显示；
+/// - 从 Remote Command 中心收媒体键、耳机线控、Siri 的播放指令。
+///
+/// 命令回调可能不在主线程，统一切回 MainActor 再调用 model。
+@MainActor
+final class SystemMediaSession {
+    private weak var model: KongshanModel?
+    /// addTarget 返回的 token 必须保留，deactivate 时要逐个移除。
+    private var targets: [(command: MPRemoteCommand, token: Any)] = []
+    private var lastPositionPush: Date = .distantPast
+    /// 封面只从磁盘读一次；这些是降采样过的小图，常驻内存代价可忽略。
+    private var artworkCache: [UUID: NSImage?] = [:]
+
+    init(model: KongshanModel) { self.model = model }
+
+    // MARK: - 系统命令注册
+
+    func activate() {
+        guard targets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+
+        let play = center.playCommand
+        targets.append((play, play.addTarget { [weak self] _ in
+            self?.dispatch { $0.play() }
+            return .success
+        }))
+        let pause = center.pauseCommand
+        targets.append((pause, pause.addTarget { [weak self] _ in
+            self?.dispatch { $0.pause() }
+            return .success
+        }))
+        let toggle = center.togglePlayPauseCommand
+        targets.append((toggle, toggle.addTarget { [weak self] _ in
+            self?.dispatch { $0.togglePlayPause() }
+            return .success
+        }))
+        let next = center.nextTrackCommand
+        targets.append((next, next.addTarget { [weak self] _ in
+            self?.dispatch { $0.next() }
+            return .success
+        }))
+        let previous = center.previousTrackCommand
+        targets.append((previous, previous.addTarget { [weak self] _ in
+            self?.dispatch { $0.previous() }
+            return .success
+        }))
+        let seek = center.changePlaybackPositionCommand
+        // 系统默认禁用拖动进度，必须显式开启，控制中心才接受拖动。
+        seek.isEnabled = true
+        targets.append((seek, seek.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let time = event.positionTime
+            self?.dispatch { $0.seek(to: time) }
+            return .success
+        }))
+    }
+
+    func deactivate() {
+        for target in targets { target.command.removeTarget(target.token) }
+        targets.removeAll()
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = nil
+        center.playbackState = .stopped
+    }
+
+    /// 命令 handler 不保证在主线程，切回 MainActor 再操作 model。
+    nonisolated private func dispatch(_ action: @escaping @MainActor (KongshanModel) -> Void) {
+        Task { @MainActor [weak self] in
+            guard let self, let model = self.model else { return }
+            action(model)
+        }
+    }
+
+    // MARK: - 信息同步
+
+    /// 切歌、播放状态、进度拖动后立刻同步。
+    func sync() { pushInfo() }
+
+    /// 播放中进度每秒推一次即可：系统自己按 playbackRate 插值，
+    /// 没必要跟着引擎的 0.1 秒 tick 刷系统字典。
+    func notePosition() {
+        guard Date().timeIntervalSince(lastPositionPush) >= 1 else { return }
+        pushInfo()
+    }
+
+    private func pushInfo() {
+        guard let model, let track = model.currentTrack, !track.isMissing else {
+            let center = MPNowPlayingInfoCenter.default()
+            center.nowPlayingInfo = nil
+            center.playbackState = .stopped
+            return
+        }
+        lastPositionPush = Date()
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist.isEmpty ? "未知艺人" : track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
+            MPMediaItemPropertyMediaType: NSNumber(value: MPMediaType.anyAudio.rawValue),
+            MPMediaItemPropertyPlaybackDuration: NSNumber(value: model.displayDuration),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: NSNumber(value: model.displayPosition),
+            MPNowPlayingInfoPropertyPlaybackRate: NSNumber(value: model.isPlaying ? 1.0 : 0.0),
+        ]
+        if let artwork = artwork(for: track) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        }
+
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = info
+        center.playbackState = model.isPlaying ? .playing : .paused
+    }
+
+    private func artwork(for track: Track) -> NSImage? {
+        if let cached = artworkCache[track.id] { return cached }
+        let image = model?.artworkURL(for: track).flatMap { NSImage(contentsOf: $0) }
+        artworkCache[track.id] = image
+        return image
+    }
+}
