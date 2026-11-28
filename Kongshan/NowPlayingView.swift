@@ -64,7 +64,7 @@ struct NowPlayingView: View {
                         }
                         .frame(width: model.hasLyrics ? 420 : 600, height: 66)
                     }
-                    .offset(x: model.hasLyrics ? -250 : 0)
+                    .offset(x: model.hasLyrics ? -CoverFlightSpace.lyricsShift : 0)
                     .animation(.spring(response: 0.55, dampingFraction: 0.82), value: model.hasLyrics)
 
                     if model.hasLyrics {

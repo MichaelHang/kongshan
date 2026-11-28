@@ -93,6 +93,13 @@ public final class LyricsService {
     }
 
     public func resolve(for track: Track) async -> ResolvedLyrics? {
+        resolveSync(for: track)
+    }
+
+    /// 同步判定一首歌是否会有歌词，供封面飞行动画在点选瞬间锁定终点用。
+    /// 查找逻辑与 resolve 完全一致（override → 同名 .lrc），只是不切到后台。
+    /// 文件都很小且只在点选时调一次，不会卡住主线程。
+    public func resolveSync(for track: Track) -> ResolvedLyrics? {
         if let override = cache.loadOverride(for: track.id), !override.lines.isEmpty {
             return ResolvedLyrics(lyrics: override, origin: .override)
         }
@@ -106,6 +113,15 @@ public final class LyricsService {
         }
 
         return nil
+    }
+
+    /// 点选瞬间预判 hasLyrics：决定黑胶最终停在居中还是左移 250pt。
+    /// 和 KongshanModel.hasLyrics 保持同一判定（非空 + 同步歌词或时长有效）。
+    public func hasLyricsSync(for track: Track) -> Bool {
+        guard let resolved = resolveSync(for: track), !resolved.lyrics.lines.isEmpty else {
+            return false
+        }
+        return resolved.lyrics.isSynced || track.duration > 0
     }
 
     /// LRC files are small but not always UTF-8. Many Chinese sidecars are

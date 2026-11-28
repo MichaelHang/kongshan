@@ -9,6 +9,9 @@ import UniformTypeIdentifiers
 /// 封面飞行的坐标空间：主页黑胶与唱片架卡片都在 root 的这个名字下上报 frame。
 enum CoverFlightSpace {
     static let name = "kongshanFlight"
+    /// 有歌词时主页黑胶左移的距离。NowPlayingView 的 offset 与飞行终点预判共用，
+    /// 保持一致，避免两处硬编码各自漂移。
+    static let lyricsShift: CGFloat = 250
 }
 
 /// 一次封面飞行：从唱片架卡片封面飞到主页黑胶封面。坐标均在 root 坐标系。
@@ -48,8 +51,8 @@ final class KongshanModel: ObservableObject {
     /// 唱片架选歌后的封面飞行；非 nil 时根视图叠一层临时封面从起点飞到黑胶。
     @Published var coverFlight: CoverFlight?
     /// 主页黑胶中心的封面在 root 坐标系里的 frame，由 VinylView 持续上报。
-    /// 必须 @Published：歌词异步解析完黑胶会左移/右移，飞行终点要跟着实时走，
-    /// 否则用点选瞬间的快照会在歌词状态切换时飞到旧位置。
+    /// 飞行终点在点选瞬间读取它并一次性锁定（见 selectFromShelf）；飞行途中
+    /// 黑胶因歌词异步解析而移动，但飞行不跟随，否则整条轨迹会被拉偏。
     @Published var vinylCoverFrame: CGRect = .zero
 
     /// 音频引擎只认原生格式；FLAC/APE 等交给空山已有的转码队列。
@@ -274,7 +277,22 @@ final class KongshanModel: ObservableObject {
     func selectFromShelf(_ track: Track, originFrame: CGRect? = nil) {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !reduceMotion, let from = originFrame, from != .zero, vinylCoverFrame != .zero {
-            coverFlight = CoverFlight(from: from, to: vinylCoverFrame,
+            // 飞行终点必须一次性锁定为「新歌播放后黑胶的最终位置」，不能每帧跟随
+            // vinylCoverFrame：歌词异步解析完黑胶会走 0.55s 的左移/右移动画，target
+            // 一动就把整条轨迹（连起飞段）拉偏，表现为「有歌词时起飞位置不对」。
+            //
+            // 当前 vinylCoverFrame 还是旧歌状态，且已含旧歌的歌词偏移（有歌词时
+            // 黑胶左移 lyricsShift，x 更小）。主页 offset 是 -lyricsShift，方向是「左」。
+            // 先把当前位置按旧歌偏移还原到无歌词基准，再按新歌状态施加左移：
+            //   oldShift = 旧歌已经左移的量，newShift = 新歌需要左移的量。
+            //   target.x = 当前.x + oldShift - newShift
+            // 之前写成 newShift - oldShift 符号相反，导致「无→有」「有→无」两种
+            // 歌词状态切换时终点错开 2×lyricsShift（有→有 / 无→无 不变，所以没暴露）。
+            let oldShift: CGFloat = hasLyrics ? CoverFlightSpace.lyricsShift : 0
+            let newShift: CGFloat = lyricsService.hasLyricsSync(for: track)
+                ? CoverFlightSpace.lyricsShift : 0
+            let target = vinylCoverFrame.offsetBy(dx: oldShift - newShift, dy: 0)
+            coverFlight = CoverFlight(from: from, to: target,
                                       coverURL: artworkURL(for: track))
         } else {
             coverFlight = nil

@@ -13,10 +13,10 @@ struct CoverFlightView: View {
     @State private var progress: CGFloat = 0
 
     var body: some View {
-        // 终点取黑胶的实时位置，不用点选瞬间的快照：歌词异步解析完成后黑胶会
-        // 左移/右移 250pt，固定在旧坐标会在「有歌词↔无歌词」切换时飞错地方。
-        let target = model.vinylCoverFrame == .zero ? flight.to : model.vinylCoverFrame
-        let rect = interpolated(flight.from, target, progress)
+        // 终点用点选瞬间锁定的 flight.to：新歌的歌词状态已同步预判并算进落点。
+        // 不跟随实时 vinylCoverFrame——歌词解析后黑胶左移/右移的 0.55s 动画会
+        // 让每帧 target 变化，把整条轨迹（连起飞段）拉偏。
+        let rect = interpolated(flight.from, flight.to, progress)
         // 优先复用卡片按起点尺寸已解码的那张图：飞行一开始就有画面，不必等到
         // 飞行途中才按 196 的新档位异步解码（「第一次点没图」的根因）。
         let cached = KongshanCover.cachedImage(for: flight.coverURL,
