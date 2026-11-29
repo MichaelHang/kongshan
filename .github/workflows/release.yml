@@ -1,0 +1,60 @@
+name: Build DMG
+
+# 每次 push 到 main（或手动触发）就归档、打包 dmg，并更新滚动的 latest Release。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version
+
+      # 工程已配置 ad-hoc 签名（CODE_SIGN_IDENTITY = "-"，无 DEVELOPMENT_TEAM），
+      # archive 产物即为 "Sign to Run Locally"，无需额外 codesign。
+      - name: Archive
+        run: |
+          xcodebuild \
+            -project Kongshan.xcodeproj \
+            -scheme Kongshan \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -archivePath "$RUNNER_TEMP/Kongshan.xcarchive" \
+            clean archive
+
+      # 产物 app 名来自 Info.plist 的 CFBundleDisplayName，是中文「空山.app」，
+      # 因此用通配符取，不硬编码文件名。
+      - name: Package DMG
+        run: |
+          APP=$(find "$RUNNER_TEMP/Kongshan.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$APP" || { echo "::error::no .app found in archive"; exit 1; }
+          echo "Packaging: $APP"
+          hdiutil create -volname "空山" -srcfolder "$APP" -ov -format UDZO "$RUNNER_TEMP/Kongshan.dmg"
+          hdiutil verify "$RUNNER_TEMP/Kongshan.dmg"
+
+      # 滚动 latest Release：固定文件名 Kongshan.dmg，配合 overwrite_files 每次覆盖，
+      # 不会每推一次就多出一个 Release 或累积一堆 asset。
+      - name: Publish to latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: 空山 (latest)
+          prerelease: true
+          overwrite_files: true
+          files: ${{ runner.temp }}/Kongshan.dmg
+          body: |
+            自动构建自 commit `${{ github.sha }}`。
+
+            Ad-hoc 签名、未经公证。首次打开若被 Gatekeeper 拦截，请在终端执行：
+            `xattr -cr /Applications/空山.app`
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

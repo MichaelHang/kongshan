@@ -2,7 +2,7 @@
 
 [English README](README.en.md)
 
-![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white) ![Swift 5](https://img.shields.io/badge/Swift-5-orange?logo=swift) ![MIT](https://img.shields.io/badge/license-MIT-2F7D6A) ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-2F7D6A) ![Local only](https://img.shields.io/badge/network-none-7B6A55)
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white) ![Swift 5](https://img.shields.io/badge/Swift-5-orange?logo=swift) ![MIT](https://img.shields.io/badge/license-MIT-2F7D6A) ![Universal](https://img.shields.io/badge/Intel%20%2B%20Apple%20Silicon-universal-2F7D6A) ![Local only](https://img.shields.io/badge/network-none-7B6A55)
 
 一款为**专注听本地音乐**而生的原生 macOS 播放器。
 
