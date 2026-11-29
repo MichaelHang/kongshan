@@ -59,7 +59,9 @@ struct KongshanCover: View {
             image = cached
             return
         }
-        let decoded = await Task.detached(priority: .userInitiated) {
+        // 显式声明闭包与结果的 NSImage? 类型：部分 Xcode 版本会把 `??` 两侧 optional
+        // 的 Task.detached 推断成 NSObject?，导致缓存写入和 image 赋值编译失败。
+        let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> NSImage? in
             Self.downsample(url: url, maxPixelSize: pixelSize) ?? NSImage(contentsOf: url)
         }.value
         guard let decoded else { return }
