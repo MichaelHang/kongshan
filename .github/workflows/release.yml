@@ -1,10 +1,19 @@
 name: Build DMG
 
-# 每次 push 到 main（或手动触发）就归档、打包 dmg，并更新滚动的 latest Release。
+# 版本化发布：tag 是唯一版本来源（v1.0、v1.2.0 ...），推 tag 才发版。
+# 构建时把 tag 版本注入 Xcode 的 MARKETING_VERSION，写进 App 的 Info.plist；
+# 构建完回读校验，防止 App 里显示的版本和 Release 对不上。
+# workflow_dispatch 可传一个已存在的 tag 重跑；留空则用工程占位版本验证流程。
 on:
   push:
-    branches: [main]
+    tags:
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（如 v1.2.0）；留空用工程占位版本验证流程'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -15,9 +24,33 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Show toolchain
         run: xcodebuild -version
+
+      # tag → MARKETING_VERSION；CURRENT_PROJECT_VERSION 用 CI 运行序号递增。
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            VERSION="${{ inputs.tag }}"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            PLACEHOLDER=$(grep -m1 'MARKETING_VERSION = ' Kongshan.xcodeproj/project.pbxproj \
+              | sed -E 's/.*MARKETING_VERSION = ([^;]+);.*/\1/')
+            VERSION="v${PLACEHOLDER}"
+          fi
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || {
+            echo "::error::非法版本号 $VERSION（应为 vX.Y 或 vX.Y.Z）"; exit 1; }
+          MARKETING="${VERSION#v}"
+          BUILD="${{ github.run_number }}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "marketing=$MARKETING" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Release: $VERSION | MARKETING_VERSION=$MARKETING | CURRENT_PROJECT_VERSION=$BUILD"
 
       # 工程已配置 ad-hoc 签名（CODE_SIGN_IDENTITY = "-"，无 DEVELOPMENT_TEAM），
       # archive 产物即为 "Sign to Run Locally"，无需额外 codesign。
@@ -29,31 +62,40 @@ jobs:
             -configuration Release \
             -destination 'platform=macOS' \
             -archivePath "$RUNNER_TEMP/Kongshan.xcarchive" \
+            MARKETING_VERSION="${{ steps.ver.outputs.marketing }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}" \
             clean archive
 
       # 产物 app 名来自 Info.plist 的 CFBundleDisplayName，是中文「空山.app」，
       # 因此用通配符取，不硬编码文件名。
-      - name: Package DMG
+      - name: Verify embedded version
         run: |
           APP=$(find "$RUNNER_TEMP/Kongshan.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
           test -n "$APP" || { echo "::error::no .app found in archive"; exit 1; }
-          echo "Packaging: $APP"
-          hdiutil create -volname "空山" -srcfolder "$APP" -ov -format UDZO "$RUNNER_TEMP/Kongshan.dmg"
-          hdiutil verify "$RUNNER_TEMP/Kongshan.dmg"
+          EMBEDDED=$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")
+          EXPECTED="${{ steps.ver.outputs.marketing }}"
+          echo "Embedded: $EMBEDDED | Expected: $EXPECTED"
+          [[ "$EMBEDDED" == "$EXPECTED" ]] || {
+            echo "::error::App 内版本号 $EMBEDDED 与 tag 版本 $EXPECTED 不一致"; exit 1; }
 
-      # 滚动 latest Release：固定文件名 Kongshan.dmg，配合 overwrite_files 每次覆盖，
-      # 不会每推一次就多出一个 Release 或累积一堆 asset。
-      - name: Publish to latest Release
+      - name: Package DMG
+        run: |
+          APP=$(find "$RUNNER_TEMP/Kongshan.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
+          echo "Packaging: $APP"
+          DMG="$RUNNER_TEMP/Kongshan-${{ steps.ver.outputs.version }}.dmg"
+          hdiutil create -volname "空山" -srcfolder "$APP" -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
+
+      # 每个 tag 一条 Release：标题为 kongshan <版本>，GitHub 自动生成 changelog。
+      - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: 空山 (latest)
-          prerelease: true
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: kongshan ${{ steps.ver.outputs.version }}
+          generate_release_notes: true
           overwrite_files: true
-          files: ${{ runner.temp }}/Kongshan.dmg
+          files: ${{ runner.temp }}/Kongshan-${{ steps.ver.outputs.version }}.dmg
           body: |
-            自动构建自 commit `${{ github.sha }}`。
-
             Ad-hoc 签名、未经公证。首次打开若被 Gatekeeper 拦截，请在终端执行：
             `xattr -cr /Applications/空山.app`
         env:
