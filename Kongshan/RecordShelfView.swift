@@ -1,3 +1,4 @@
+import AppKit
 import KongshanCore
 import SwiftUI
 
@@ -57,8 +58,22 @@ private struct ShelfCardView: View {
 
     var body: some View {
         let coverSize: CGFloat = card.isCurrent ? 190 : 156
+        // 中心聚焦衰减：以封面中心到视口中心（root 坐标 x=540）的水平距离为驱动。
+        // 用 midX 反推焦点——缩放锚点 .bottom 是水平居中，不改变 midX，因此不会
+        // 形成「缩放→frame 变→再缩放」的震荡。全部是滚动位置的纯函数、无时间动画，
+        // tap 瞬间 frame 稳定；GeometryReader 读缩放后的所见矩形，飞行起点所见即所得。
+        let distance = coverFrame == .zero ? 0 : abs(coverFrame.midX - 540)
+        let focus = Self.focusFactor(distance)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // 当前播放卡已有 156→190 的放大，不参与二次缩放（避免两种缩放叠加）。
+        let focusScale: CGFloat = (card.isCurrent || reduceMotion) ? 1 : 1 - 0.10 * focus
+        let dim: Double = reduceMotion ? 0.10 * focus : 0.16 * focus
+        let shadowRadius: CGFloat = card.isCurrent ? 30 : 18 - 10 * focus
+        let shadowAlpha: Double = card.isCurrent ? 0.55 : 0.4 - 0.30 * focus
+        let shadowY: CGFloat = card.isCurrent ? 18 : 10 - 6 * focus
+
         Button {
-            // 上报的 frame 已是 root 坐标系下、含 offset 的封面最终位置。
+            // 上报的 frame 已是 root 坐标系下、含 offset 与聚焦缩放的封面最终位置。
             card.action(coverFrame == .zero
                         ? CGRect(x: 0, y: 0, width: coverSize, height: coverSize)
                         : coverFrame)
@@ -69,8 +84,13 @@ private struct ShelfCardView: View {
                                   size: coverSize,
                                   cornerRadius: card.isCurrent ? 6 : 5)
                         .frame(width: coverSize, height: coverSize)
-                        .shadow(color: .black.opacity(card.isCurrent ? 0.55 : 0.4),
-                                radius: card.isCurrent ? 30 : 18, y: card.isCurrent ? 18 : 10)
+                        // 边缘遮罩叠在封面上、随封面一起缩放；文字不受影响。不吃点击。
+                        .overlay {
+                            if dim > 0 { Color.black.opacity(dim) }
+                        }
+                        .scaleEffect(focusScale, anchor: .bottom)
+                        .shadow(color: .black.opacity(shadowAlpha),
+                                radius: shadowRadius, y: shadowY)
                         .background(GeometryReader { geo in
                             Color.clear.preference(key: SelfCoverFrameKey.self,
                                                    value: geo.frame(in: .named(CoverFlightSpace.name)))
@@ -109,6 +129,14 @@ private struct ShelfCardView: View {
             .animation(.easeInOut(duration: 0.2), value: card.isCurrent)
         }
         .buttonStyle(.plain)
+    }
+
+    /// 到视口中心的距离 → 聚焦衰减因子。中心 ±120pt 为满亮平台，之后用
+    /// smoothstep 平滑衰减到 ±376pt（约第二邻居位置）饱和，避免阈值跳变闪烁。
+    private static func focusFactor(_ distance: CGFloat) -> CGFloat {
+        guard distance > 120 else { return 0 }
+        let t = min(max((distance - 120) / (376 - 120), 0), 1)
+        return t * t * (3 - 2 * t)
     }
 }
 
@@ -295,6 +323,49 @@ struct RecordShelfView: View {
                     .padding(.bottom, 20)
                 }
                 .frame(width: 1080, height: 300)
+                // 静态光场：两端压暗、中央透亮，把视线导向中间的唱片。0 时长、
+                // 纯合成、不吃点击，也不触碰任何卡片几何——懒加载与飞行坐标都不受影响。
+                .overlay {
+                    ZStack {
+                        // 两端压暗：压暗区往中心移，覆盖到实际可见的左右邻卡，
+                        // 只留中间 ±120pt 透亮。0 时长、纯合成。
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black.opacity(0.34), location: 0),
+                                .init(color: .black.opacity(0.26), location: 0.10),
+                                .init(color: .black.opacity(0.14), location: 0.24),
+                                .init(color: .black.opacity(0.03), location: 0.39),
+                                .init(color: .clear, location: 0.45),
+                                .init(color: .clear, location: 0.55),
+                                .init(color: .black.opacity(0.03), location: 0.61),
+                                .init(color: .black.opacity(0.14), location: 0.76),
+                                .init(color: .black.opacity(0.26), location: 0.90),
+                                .init(color: .black.opacity(0.34), location: 1)
+                            ],
+                            startPoint: .leading, endPoint: .trailing
+                        )
+                        // 中央暖光：淡琥珀聚光，强化「视线落在中央」的引导。
+                        RadialGradient(
+                            colors: [KongshanTheme.amber.opacity(0.04), KongshanTheme.amber.opacity(0)],
+                            center: .center, startRadius: 40, endRadius: 240
+                        )
+                    }
+                    // 垂直两端渐隐：光场只覆盖 300pt 滚动区，若上下边缘硬切，
+                    // 底边会形成一条可见的亮度分割线。
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.16),
+                                .init(color: .black, location: 0.80),
+                                .init(color: .clear, location: 1)
+                            ],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+                    .allowsHitTesting(false)
+                }
+                // 注：光场层上下边缘必须渐隐，否则 300pt 滚动区底边会出现亮度硬切分割线。
                 // 切换模式/进入二级时重建滚动容器，确保下面的定位能重新触发。
                 .id(scrollScope)
                 .onAppear {
