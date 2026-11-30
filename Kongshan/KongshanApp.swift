@@ -17,6 +17,9 @@ struct KongshanApp: App {
         .windowResizability(.contentSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            // 播放器没有帮助文档，也没有可撤销的编辑操作，去掉这两个菜单的内容。
+            CommandGroup(replacing: .help) {}
+            CommandGroup(replacing: .undoRedo) {}
             CommandMenu("播放") {
                 Button("播放 / 暂停") { delegate.model.togglePlayPause() }
                     .keyboardShortcut(" ", modifiers: [])
@@ -54,6 +57,54 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.bringToFront()
         }
+        // SwiftUI 首帧稍后才装配菜单栏，延后一拍再裁剪。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.configureMenus()
+        }
+    }
+
+    /// 系统默认菜单里很多项对本地播放器没有意义（显示、帮助、查找、拼写检查等）。
+    /// SwiftUI 只能按 CommandGroupPlacement 增删，整菜单删除要在 AppKit 层处理。
+    private func configureMenus() {
+        guard let mainMenu = NSApp.mainMenu else { return }
+
+        // 整菜单删除：显示（全屏对固定尺寸窗口无意义）/ 帮助（没有帮助文档）
+        let removableMenus: Set<String> = ["View", "显示", "视图", "Help", "帮助"]
+        for item in mainMenu.items where removableMenus.contains(item.title) {
+            mainMenu.removeItem(item)
+        }
+
+        // 编辑菜单只保留剪切/拷贝/粘贴/全选——唱片架的搜索框需要这些快捷键。
+        if let edit = mainMenu.items.first(where: { $0.title == "Edit" || $0.title == "编辑" })?.submenu {
+            let junk: Set<String> = [
+                "Find", "查找",
+                "Spelling and Grammar", "拼写与语法检查", "Spelling", "拼写",
+                "Substitutions", "替换", "Auto Fill", "自动填充", "自动填充…",
+                "Speech", "语音", "Start Speaking", "开始朗读", "Stop Speaking", "停止朗读",
+                "Start Dictation", "开始听写", "开始听写…", "Emoji & Symbols", "表情与符号",
+                "Translate", "翻译"
+            ]
+            for item in edit.items where junk.contains(item.title) {
+                edit.removeItem(item)
+            }
+        }
+
+        // 兜底：若某些菜单项仍是英文（AppKit 默认菜单没走本地化），就地改成中文。
+        let zhTitles: [String: String] = [
+            "File": "文件", "Edit": "编辑", "Window": "窗口",
+            "Open…": "打开…", "Close": "关闭", "Minimize": "最小化", "Zoom": "缩放",
+            "Bring All to Front": "全部置于前台",
+            "Cut": "剪切", "Copy": "拷贝", "Paste": "粘贴", "Select All": "全选",
+            "Undo": "撤销", "Redo": "重做",
+            "Hide": "隐藏", "Quit": "退出"
+        ]
+        func localize(_ menu: NSMenu) {
+            for item in menu.items {
+                if let title = zhTitles[item.title] { item.title = title }
+                if let submenu = item.submenu { localize(submenu) }
+            }
+        }
+        localize(mainMenu)
     }
 
     /// 把 App 与主窗口带到前台。Mini 模式下主窗口本就隐藏，置前也无害。
