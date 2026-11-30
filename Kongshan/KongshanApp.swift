@@ -33,6 +33,9 @@ struct KongshanApp: App {
                     .keyboardShortcut("o", modifiers: .command)
             }
         }
+        Settings {
+            SettingsView(model: delegate.model)
+        }
     }
 }
 
@@ -50,9 +53,11 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
         model.start()
         model.onShowMainWindow = { [weak self] in self?.showMainWindow() }
         model.onShowMiniCard = { [weak self] in self?.showMiniCard() }
+        model.onMiniAlwaysOnTopChanged = { [weak self] in self?.miniPanel?.setAlwaysOnTop($0) }
         miniPanel = MiniCardWindowController(model: model) { [weak self] in
             self?.showMainWindow()
         }
+        miniPanel?.setAlwaysOnTop(model.miniAlwaysOnTop)
         // 等首帧渲染后主动激活并把主窗口置前，避免窗口停在后台。
         DispatchQueue.main.async { [weak self] in
             self?.bringToFront()
@@ -61,6 +66,11 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.configureMenus()
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // SwiftUI/AppKit 可能在启动后重新装配默认菜单，激活时再裁一次，防止帮助菜单复活。
+        configureMenus()
     }
 
     /// 系统默认菜单里很多项对本地播放器没有意义（显示、帮助、查找、拼写检查等）。

@@ -151,6 +151,11 @@ final class MiniCardWindowController {
         }
     }
 
+    /// 设置里可关掉置顶：关掉后 Mini 卡片退到普通窗口层级，会被其他 App 盖住。
+    func setAlwaysOnTop(_ value: Bool) {
+        panel.level = value ? .floating : .normal
+    }
+
     func hide() { panel.orderOut(nil) }
     var isVisible: Bool { panel.isVisible }
 }

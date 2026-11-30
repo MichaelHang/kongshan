@@ -161,10 +161,17 @@ public final class LibraryStore {
 
     /// Removes a folder and the tracks that live inside it. Playlist entries for
     /// those tracks are pruned because the user explicitly removed the folder.
+    ///
+    /// Nested folders imported on their own are removed too: their tracks share
+    /// the prefix (and are dropped below), so leaving the folder registered
+    /// would silently re-import those tracks on the next rescan.
     public func removeFolder(_ url: URL) {
         let folder = url.standardizedFileURL
-        index.folders.removeAll { $0.standardizedFileURL == folder }
         let prefix = folder.path + "/"
+        index.folders.removeAll {
+            let path = $0.standardizedFileURL.path
+            return path == folder.path || path.hasPrefix(prefix)
+        }
         unreadableURLs.removeAll { $0.standardizedFileURL.path.hasPrefix(prefix) }
         removeTracks { $0.url.standardizedFileURL.path.hasPrefix(prefix) }
     }

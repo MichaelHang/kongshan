@@ -54,6 +54,11 @@ final class KongshanModel: ObservableObject {
     /// 飞行终点在点选瞬间读取它并一次性锁定（见 selectFromShelf）；飞行途中
     /// 黑胶因歌词异步解析而移动，但飞行不跟随，否则整条轨迹会被拉偏。
     @Published var vinylCoverFrame: CGRect = .zero
+    /// 设置的镜像：Settings 面板绑定这些值，改动由 setXXX 写回 library 并持久化。
+    @Published private(set) var miniAlwaysOnTop: Bool = true
+    @Published private(set) var appLanguage: String = "system"
+    /// 曲库文件夹（已导入）。从 index 读，删除/添加后刷新。
+    @Published private(set) var folders: [URL] = []
 
     /// 音频引擎只认原生格式；FLAC/APE 等交给空山已有的转码队列。
     private let transcode: TranscodeQueue
@@ -71,6 +76,8 @@ final class KongshanModel: ObservableObject {
     /// 供 App/窗口控制器回调：展开主窗口、显示 Mini 卡片、退出。
     var onShowMainWindow: (() -> Void)?
     var onShowMiniCard: (() -> Void)?
+    /// Mini 置顶开关变化时通知窗口控制器更新 NSPanel.level。
+    var onMiniAlwaysOnTopChanged: ((Bool) -> Void)?
 
     init(directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -91,6 +98,9 @@ final class KongshanModel: ObservableObject {
 
         restoreSession()
         volume = library.settings.volume
+        miniAlwaysOnTop = library.settings.miniAlwaysOnTop
+        appLanguage = library.settings.appLanguage
+        folders = library.index.folders
         engine.setVolume(Float(volume))
         observeEngine()
         installKeyMonitor()
@@ -248,11 +258,82 @@ final class KongshanModel: ObservableObject {
         if report.added > 0 { say("已放入 \(report.added) 首") }
     }
 
+    func trackCount(in folder: URL) -> Int {
+        let prefix = folder.standardizedFileURL.path + "/"
+        return library.index.tracks.filter {
+            $0.url.standardizedFileURL.path.hasPrefix(prefix)
+        }.count
+    }
+
+    /// 从曲库移除一个导入文件夹。当前曲目若在其中则停止播放，播放队列里
+    /// 对应的 ID 一并剔除，避免下次点「下一首」跳到已经不在曲库的歌。
+    func removeFolder(_ url: URL) {
+        let folder = url.standardizedFileURL
+        let prefix = folder.path + "/"
+        let removedIDs = Set(library.index.tracks.filter {
+            $0.url.standardizedFileURL.path.hasPrefix(prefix)
+        }.map(\.id))
+
+        library.removeFolder(folder)
+        folders = library.index.folders
+        refreshLibrary()
+
+        if let current = currentTrack, removedIDs.contains(current.id) {
+            engine.unload()
+            currentTrack = nil
+            activeLyrics = nil
+            mediaSession.sync()
+        }
+        if !removedIDs.isEmpty {
+            let remaining = queue.trackIDs.filter { !removedIDs.contains($0) }
+            queue.replace(with: remaining, startAt: 0)
+            saveSession()
+        }
+        say("已移除文件夹及其中的 \(removedIDs.count) 首")
+    }
+
     private func refreshLibrary() {
         tracks = library.index.tracks
         guard let id = currentTrack?.id,
               let updated = tracks.first(where: { $0.id == id }) else { return }
         currentTrack = updated
+    }
+
+    // MARK: - Settings
+
+    func setMiniAlwaysOnTop(_ value: Bool) {
+        guard miniAlwaysOnTop != value else { return }
+        var settings = library.settings
+        settings.miniAlwaysOnTop = value
+        library.settings = settings
+        library.saveSettings()
+        // 设置的 Binding setter 在 SwiftUI 视图更新期间调用，@Published 赋值要错开这一帧。
+        Task { @MainActor [weak self] in
+            guard let self, self.miniAlwaysOnTop != value else { return }
+            self.miniAlwaysOnTop = value
+            self.onMiniAlwaysOnTopChanged?(value)
+        }
+    }
+
+    /// 语言写入 UserDefaults 的 `AppleLanguages`（LaunchServices 读这里），
+    /// 当前进程不热切换，重启后生效。
+    func setAppLanguage(_ language: String) {
+        guard ["system", "zh", "en"].contains(language),
+              appLanguage != language else { return }
+        var settings = library.settings
+        settings.appLanguage = language
+        library.settings = settings
+        library.saveSettings()
+        // Picker 的 Binding setter 在视图更新期间调用，@Published 赋值推迟到下一帧。
+        Task { @MainActor [weak self] in
+            guard let self, self.appLanguage != language else { return }
+            self.appLanguage = language
+            switch language {
+            case "zh": UserDefaults.standard.set(["zh-Hans"], forKey: "AppleLanguages")
+            case "en": UserDefaults.standard.set(["en"], forKey: "AppleLanguages")
+            default:   UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+            }
+        }
     }
 
     // MARK: - Playback

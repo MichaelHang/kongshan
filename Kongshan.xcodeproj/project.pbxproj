@@ -20,6 +20,7 @@
 		4B54AD71B27CC97E1D491598 /* IndexStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DEED86FADB59DE4575B462 /* IndexStore.swift */; };
 		4CD7CFDF3C5B3458500E23AF /* RecordShelfView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92B71EA8E3B4D22D0CD6227 /* RecordShelfView.swift */; };
 		C0FFEE000000000000000001 /* CoverFlightView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFEE000000000000000002 /* CoverFlightView.swift */; };
+		D1A2B3C40000000000000005 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1A2B3C40000000000000006 /* SettingsView.swift */; };
 		59F69EBE9A94C9C90101301E /* AppInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B26EA89768403EDEFCAE43A /* AppInfo.swift */; };
 		752C81B18E53C6F4AC4653EE /* LibraryGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EAFBF4F623F4ACE76B51122 /* LibraryGrouping.swift */; };
 		7606C3A61180183BDBA57D29 /* KongshanModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 449C2AE70210FDC477A5FD1A /* KongshanModel.swift */; };
@@ -87,6 +88,7 @@
 		383B62264EEFCA47386A6BA8 /* LyricsFont.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsFont.swift; sourceTree = "<group>"; };
 		449C2AE70210FDC477A5FD1A /* KongshanModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KongshanModel.swift; sourceTree = "<group>"; };
 		C0FFEE000000000000000002 /* CoverFlightView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverFlightView.swift; sourceTree = "<group>"; };
+		D1A2B3C40000000000000006 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		4776B12B1938081AA9EDE446 /* MiniCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniCardView.swift; sourceTree = "<group>"; };
 		48053E6D5B7611115C0B3797 /* LibraryScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryScanner.swift; sourceTree = "<group>"; };
 		4B9D6DBBA32574B128144A44 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localization.swift; sourceTree = "<group>"; };
@@ -202,6 +204,7 @@
 				FAA585CCA95DC4CBD16A195A /* NowPlayingView.swift */,
 				D92B71EA8E3B4D22D0CD6227 /* RecordShelfView.swift */,
 				C0FFEE000000000000000002 /* CoverFlightView.swift */,
+				D1A2B3C40000000000000006 /* SettingsView.swift */,
 				185FD37685924F4F76C28BEA /* Resources */,
 			);
 			path = Kongshan;
@@ -418,6 +421,7 @@
 				E430BFA50A1828BA45A9FD37 /* NowPlayingView.swift in Sources */,
 				4CD7CFDF3C5B3458500E23AF /* RecordShelfView.swift in Sources */,
 				C0FFEE000000000000000001 /* CoverFlightView.swift in Sources */,
+				D1A2B3C40000000000000005 /* SettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -440,9 +444,9 @@
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_HARDENED_RUNTIME = NO;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 10;
 				INFOPLIST_FILE = Kongshan/Info.plist;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 0.3.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -530,9 +534,9 @@
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_HARDENED_RUNTIME = NO;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 10;
 				INFOPLIST_FILE = Kongshan/Info.plist;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 0.3.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
