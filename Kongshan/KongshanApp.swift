@@ -44,6 +44,7 @@ struct KongshanApp: App {
 final class KongshanDelegate: NSObject, NSApplicationDelegate {
     let model = KongshanModel.production()
     private var miniPanel: MiniCardWindowController?
+    private var statusBar: StatusBarController?
     /// 记住 WindowGroup 创建的主窗口。Mini 模式只是 orderOut，窗口对象还在。
     private weak var mainWindow: NSWindow?
     /// Mini 模式标记：此时 Dock 点击不应让 SwiftUI 的 WindowGroup 复活主窗口。
@@ -58,6 +59,7 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
             self?.showMainWindow()
         }
         miniPanel?.setAlwaysOnTop(model.miniAlwaysOnTop)
+        statusBar = StatusBarController(model: model)
         // 等首帧渲染后主动激活并把主窗口置前，避免窗口停在后台。
         DispatchQueue.main.async { [weak self] in
             self?.bringToFront()

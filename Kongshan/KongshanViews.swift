@@ -25,6 +25,21 @@ struct KongshanCover: View {
         return cache.object(forKey: key)
     }
 
+    /// 与视图共用同一份 NSCache：状态栏等 AppKit 组件也走这里取图，
+    /// 避免同一张封面在菜单里重复解码一次。
+    static func loadImage(for url: URL?, displayedSize: CGFloat) async -> NSImage? {
+        guard let url else { return nil }
+        let pixelSize = max(displayedSize, 24) * 2
+        let key = "\(url.absoluteString)#\(Int(pixelSize))" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> NSImage? in
+            Self.downsample(url: url, maxPixelSize: pixelSize) ?? NSImage(contentsOf: url)
+        }.value
+        guard let decoded else { return nil }
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -52,21 +67,7 @@ struct KongshanCover: View {
     }
 
     private func load() async {
-        guard let url else { image = nil; return }
-        let pixelSize = max(size, 24) * 2
-        let key = "\(url.absoluteString)#\(Int(pixelSize))" as NSString
-        if let cached = Self.cache.object(forKey: key) {
-            image = cached
-            return
-        }
-        // 显式声明闭包与结果的 NSImage? 类型：部分 Xcode 版本会把 `??` 两侧 optional
-        // 的 Task.detached 推断成 NSObject?，导致缓存写入和 image 赋值编译失败。
-        let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> NSImage? in
-            Self.downsample(url: url, maxPixelSize: pixelSize) ?? NSImage(contentsOf: url)
-        }.value
-        guard let decoded else { return }
-        Self.cache.setObject(decoded, forKey: key)
-        image = decoded
+        image = await Self.loadImage(for: url, displayedSize: size)
     }
 
     /// CGImageSource 直接解到目标尺寸，不先载入全尺寸图再缩放。
