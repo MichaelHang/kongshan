@@ -4,6 +4,7 @@ import Foundation
 public enum LyricsOrigin: String, Codable, Equatable {
     case override
     case sidecar
+    case embedded
     case online
     case none
 }
@@ -82,9 +83,10 @@ public struct LyricsDisplayState: Equatable {
 }
 
 /// Resolves lyrics in priority order: manual override first, then a
-/// same-name `.lrc` sidecar next to the audio file. Online lookup (LRCLIB)
-/// was removed with this fork; the `online` origin remains in the enum only
-/// so previously persisted data still decodes.
+/// same-name `.lrc` sidecar next to the audio file, then lyrics embedded in
+/// the audio file itself (ID3 USLT / iTunes ©lyr / FLAC Vorbis / APEv2).
+/// Online lookup (LRCLIB) was removed with this fork; the `online` origin
+/// remains in the enum only so previously persisted data still decodes.
 public final class LyricsService {
     private let cache: LyricsCache
 
@@ -93,11 +95,18 @@ public final class LyricsService {
     }
 
     public func resolve(for track: Track) async -> ResolvedLyrics? {
-        resolveSync(for: track)
+        // override / 同名 .lrc 是纯文件 IO，同步走完即可；没有才读内嵌。
+        if let local = resolveSync(for: track) { return local }
+        guard let text = await EmbeddedLyricsReader.read(at: track.url) else { return nil }
+        let parsed = LRCParser.parse(text)
+        guard !parsed.lines.isEmpty else { return nil }
+        return ResolvedLyrics(lyrics: parsed, origin: .embedded, sourceURL: track.url)
     }
 
     /// 同步判定一首歌是否会有歌词，供封面飞行动画在点选瞬间锁定终点用。
-    /// 查找逻辑与 resolve 完全一致（override → 同名 .lrc），只是不切到后台。
+    /// 只覆盖 override → 同名 .lrc：读内嵌歌词要走 AVFoundation 异步 load，
+    /// 无法在点选这一帧同步拿到。因此「只有内嵌歌词」的曲目，黑胶初始落点
+    /// 会按无歌词居中，歌词加载完再切到左分栏（一次性跳动）。
     /// 文件都很小且只在点选时调一次，不会卡住主线程。
     public func resolveSync(for track: Track) -> ResolvedLyrics? {
         if let override = cache.loadOverride(for: track.id), !override.lines.isEmpty {

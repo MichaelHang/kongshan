@@ -37,6 +37,7 @@
 		AC5117B4FB1300333E03874A /* FFmpegLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 206AAD4B1E8913C60CEC2501 /* FFmpegLocator.swift */; };
 		AD742034C2F086FBF0CF9A12 /* FLACArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1966AE1FDDD19515A03DA42 /* FLACArtwork.swift */; };
 		AE645B1F78E03FD72877C197 /* LyricsSidecar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 117D0ABA194079CF7DFDC7A6 /* LyricsSidecar.swift */; };
+		F2B7C8D90000000000000001 /* EmbeddedLyricsReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2B7C8D90000000000000002 /* EmbeddedLyricsReader.swift */; };
 		AF890BB8BCBAF2E22B79A0CA /* LibraryScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48053E6D5B7611115C0B3797 /* LibraryScanner.swift */; };
 		BA90F0373D863BBA7B12CC11 /* Track.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3599B7EE1B3821325959CD48 /* Track.swift */; };
 		BE182F050AB8D01FF6399DE7 /* KongshanCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 08CB10C1FAB0411CF6DD5303 /* KongshanCore.framework */; };
@@ -80,6 +81,7 @@
 		08CB10C1FAB0411CF6DD5303 /* KongshanCore.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = KongshanCore.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		0982E3821334346FAF552912 /* PlayerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerEngine.swift; sourceTree = "<group>"; };
 		117D0ABA194079CF7DFDC7A6 /* LyricsSidecar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsSidecar.swift; sourceTree = "<group>"; };
+		F2B7C8D90000000000000002 /* EmbeddedLyricsReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedLyricsReader.swift; sourceTree = "<group>"; };
 		206AAD4B1E8913C60CEC2501 /* FFmpegLocator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFmpegLocator.swift; sourceTree = "<group>"; };
 		22C2BFF37AAA1FBCD693826B /* LRCParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LRCParser.swift; sourceTree = "<group>"; };
 		2E7FF1BB5FA5126E2DC3D17C /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
@@ -165,6 +167,7 @@
 				383B62264EEFCA47386A6BA8 /* LyricsFont.swift */,
 				8BEB901EE2C5B3361AF36FFE /* LyricsService.swift */,
 				117D0ABA194079CF7DFDC7A6 /* LyricsSidecar.swift */,
+				F2B7C8D90000000000000002 /* EmbeddedLyricsReader.swift */,
 			);
 			path = Lyrics;
 			sourceTree = "<group>";
@@ -398,6 +401,7 @@
 				7C7C98879F66D96F3A8A441D /* LyricsFont.swift in Sources */,
 				0CFC2DB2BCDD7E90D76FC4DF /* LyricsService.swift in Sources */,
 				AE645B1F78E03FD72877C197 /* LyricsSidecar.swift in Sources */,
+				F2B7C8D90000000000000001 /* EmbeddedLyricsReader.swift in Sources */,
 				8F02942DE814F784C3C3B97A /* MetadataReader.swift in Sources */,
 				35885DF67F094B7761294FE2 /* MojibakeRepair.swift in Sources */,
 				A1A46AA933983F51C06C81AB /* PlaybackQueue.swift in Sources */,
