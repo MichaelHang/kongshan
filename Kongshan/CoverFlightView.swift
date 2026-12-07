@@ -17,13 +17,11 @@ struct CoverFlightView: View {
         // 不跟随实时 vinylCoverFrame——歌词解析后黑胶左移/右移的 0.55s 动画会
         // 让每帧 target 变化，把整条轨迹（连起飞段）拉偏。
         let rect = interpolated(flight.from, flight.to, progress)
-        // 优先复用卡片按起点尺寸已解码的那张图：飞行一开始就有画面，不必等到
-        // 飞行途中才按 196 的新档位异步解码（「第一次点没图」的根因）。
-        let cached = KongshanCover.cachedImage(for: flight.coverURL,
-                                               displayedSize: flight.from.width)
+        // 用点选瞬间交给飞行层的已解码图：飞行全程强持有，不依赖 NSCache 命中。
+        // 缓存设了上限，途中若被驱逐，重新解码来不及——这正是「第一次点没图」的根因。
         Group {
-            if let cached {
-                Image(nsImage: cached)
+            if let image = flight.image {
+                Image(nsImage: image)
                     .resizable()
                     .scaledToFill()
                     .frame(width: rect.width, height: rect.height)

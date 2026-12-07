@@ -8,7 +8,14 @@ import SwiftUI
 /// 少了这三层，上千张封面的唱片架会在打开的瞬间打满磁盘 I/O 和线程池。
 struct KongshanCover: View {
     /// 按「封面 URL + 像素档位」索引；一张封面在不同尺寸下各缓存一份。
-    private static let cache = NSCache<NSString, NSImage>()
+    /// 1547 首曲目全有封面，不限上限会一路涨到数百 MB（实测 877MB）。
+    /// 双保险：张数上限 320 + 总字节上限 160MB，超出由 NSCache 按 LRU 自动驱逐。
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 320
+        cache.totalCostLimit = 160 * 1024 * 1024
+        return cache
+    }()
 
     let url: URL?
     /// 最大显示边长（pt）。解码目标 = max(size, 24) × 2。
@@ -36,7 +43,9 @@ struct KongshanCover: View {
             Self.downsample(url: url, maxPixelSize: pixelSize) ?? NSImage(contentsOf: url)
         }.value
         guard let decoded else { return nil }
-        cache.setObject(decoded, forKey: key)
+        // 传 cost 才能让 totalCostLimit 生效；按 RGBA 像素字节记账。
+        let cost = Int(pixelSize * pixelSize) * 4
+        cache.setObject(decoded, forKey: key, cost: cost)
         return decoded
     }
 

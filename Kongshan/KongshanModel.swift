@@ -20,6 +20,9 @@ struct CoverFlight: Equatable {
     let from: CGRect
     let to: CGRect
     let coverURL: URL?
+    /// 点选瞬间从 NSCache 取出的已解码图，飞行期间强持有。这样缓存即使因上限
+    /// 驱逐了这张图，飞行也有画面——不必等到飞行途中按新档位重新解码。
+    let image: NSImage?
 }
 
 /// 空山 的全部状态。刻意比空山的 AppModel 小得多：只有「听」和
@@ -373,8 +376,12 @@ final class KongshanModel: ObservableObject {
             let newShift: CGFloat = lyricsService.hasLyricsSync(for: track)
                 ? CoverFlightSpace.lyricsShift : 0
             let target = vinylCoverFrame.offsetBy(dx: oldShift - newShift, dy: 0)
+            let url = artworkURL(for: track)
+            // 卡片此刻可见，其封面必已在缓存（按起点尺寸档位）。取出来交给飞行层
+            // 强持有，飞行全程不再依赖缓存命中。
+            let image = KongshanCover.cachedImage(for: url, displayedSize: from.width)
             coverFlight = CoverFlight(from: from, to: target,
-                                      coverURL: artworkURL(for: track))
+                                      coverURL: url, image: image)
         } else {
             coverFlight = nil
         }

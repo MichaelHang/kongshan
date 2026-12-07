@@ -312,19 +312,11 @@ struct RecordShelfView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Group {
-                        // 歌曲模式曲目可能上千，必须懒加载；专辑/歌手/二级页数量
-                        // 有限，用普通 HStack——不然 scrollTo 到尚未实例化的懒加载
-                        // 卡片会被 SwiftUI 忽略，表现为切模式不跳到当前曲目所在分组。
-                        if isLazyList {
-                            LazyHStack(alignment: .bottom, spacing: 32) {
-                                shelfCards(list)
-                            }
-                        } else {
-                            HStack(alignment: .bottom, spacing: 32) {
-                                shelfCards(list)
-                            }
-                        }
+                    // 所有模式统一懒加载：专辑有 287 组、歌手 154 组，用普通 HStack
+                    // 会一次性实例化全部卡片并同时解码封面，CPU/磁盘/内存瞬时冲高。
+                    // 定位交给下方 .task(id: scrollScope) 延时完成，不依赖预先实例化。
+                    LazyHStack(alignment: .bottom, spacing: 32) {
+                        shelfCards(list)
                     }
                     .padding(.horizontal, 64)
                     .padding(.bottom, 20)
@@ -378,12 +370,19 @@ struct RecordShelfView: View {
                 // 定位绑在 scrollScope 上：随模式/二级页切换重新执行，且拿到的
                 // 是当前这一帧的 proxy 和 currentCardID。之前用 .onAppear +
                 // DispatchQueue.main.async，重建 scrollScope 时闭包可能捕获旧
-                // proxy / 旧 id，LazyHStack 首帧还没 content size，scrollTo 被忽略，
-                // 表现为切到专辑/歌手不滚动到当前曲目所在分组。
+                // proxy / 旧 id，scrollTo 被忽略，表现为切模式不跳到当前分组。
+                //
+                // 懒加载下 scrollTo 的目标可能尚未实例化：SwiftUI 的 ScrollViewReader
+                // 对 LazyHStack 仍会按 id 计算偏移（ForEach 的数据源已知全部 id），
+                // 只要容器已有 content size。这里打三拍（即时 + 80ms + 220ms）覆盖
+                // 不同 layout 时机：首帧已有尺寸就直接落位，晚到的懒加载视图由后两拍
+                // 修正。三拍都在 220ms 内，用户几乎无感。
                 .task(id: scrollScope) {
                     guard let id = currentCardID else { return }
-                    // 等懒加载容器完成首帧 layout 再定位，否则 scrollTo 会被忽略。
+                    proxy.scrollTo(id, anchor: .center)
                     try? await Task.sleep(nanoseconds: 80_000_000)
+                    proxy.scrollTo(id, anchor: .center)
+                    try? await Task.sleep(nanoseconds: 140_000_000)
                     proxy.scrollTo(id, anchor: .center)
                 }
             }
@@ -420,12 +419,6 @@ struct RecordShelfView: View {
 
     private var scrollScope: String {
         selectedGroup?.id ?? mode.rawValue
-    }
-
-    /// 只有歌曲一级页需要懒加载（曲目可达上千）。分组卡片和二级曲目页数量可控，
-    /// 用普通 HStack 保证 scrollTo 的目标一定已实例化。
-    private var isLazyList: Bool {
-        selectedGroup == nil && mode == .songs
     }
 
     /// 打开/切换时滚动到的目标：歌曲模式是当前曲目，专辑/歌手模式是它所属的分组。
