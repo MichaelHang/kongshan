@@ -34,9 +34,21 @@ public enum LibraryScanner {
 
     public static func scan(
         folders: [URL],
+        files: [URL] = [],
         reader: MetadataReading = AVFoundationMetadataReader()
     ) async -> ScanResult {
-        let urls = collectFiles(in: folders).sorted { $0.path < $1.path }
+        var urls = collectFiles(in: folders)
+        // 单独导入的文件也纳入扫描。校验它仍在磁盘上、是普通文件、格式受支持，
+        // 且与文件夹扫描结果去重（文件可能位于某个已导入文件夹内）。
+        let manager = FileManager.default
+        for file in files {
+            guard supportedExtensions.contains(file.pathExtension.lowercased()) else { continue }
+            var isDirectory: ObjCBool = false
+            guard manager.fileExists(atPath: file.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else { continue }
+            urls.append(file.standardizedFileURL)
+        }
+        urls = Array(Set(urls)).sorted { $0.path < $1.path }
 
         var byIndex: [Int: AudioMetadata] = [:]
         await withTaskGroup(of: (Int, AudioMetadata?).self) { group in

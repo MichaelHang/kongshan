@@ -239,7 +239,8 @@ struct NowPlayingView: View {
             Text("拖入文件或文件夹，或按 ⌘O")
                 .font(KongshanTheme.body(12))
                 .foregroundColor(KongshanTheme.tertiary)
+                .offset(y: 12)
         }
-        .offset(y: -20)
+        .offset(y: -44)
     }
 }

@@ -27,6 +27,17 @@ public struct ScanReport: Equatable {
     public static let empty = ScanReport(added: 0, removed: 0)
 }
 
+/// 单独导入文件的结果。`added` 是新进入曲库的曲目数，`duplicates` 是因
+/// 「已在曲库 / 已被某导入文件夹覆盖」而跳过的文件数，供 UI 提示"已存在"。
+public struct FileImportReport: Equatable {
+    public let added: Int
+    public let duplicates: Int
+    public init(added: Int, duplicates: Int) {
+        self.added = added
+        self.duplicates = duplicates
+    }
+}
+
 /// Owns the in-memory library and persists it through `IndexStore`.
 /// Rescans are incremental: unchanged files keep their `Track` untouched,
 /// changed files keep their `id`, and vanished files are removed from the
@@ -156,7 +167,61 @@ public final class LibraryStore {
         if !index.folders.contains(where: { $0.standardizedFileURL == folder }) {
             index.folders.append(folder)
         }
+        // 这个文件夹现在会覆盖其中所有单曲：从 files 里去掉这些条目，
+        // 它们的曲目归文件夹管理，设置面板的单曲列表不再重复显示。
+        let prefix = folder.path + "/"
+        let becameCovered = index.files.filter {
+            $0.standardizedFileURL.path.hasPrefix(prefix)
+        }
+        if !becameCovered.isEmpty {
+            index.files.removeAll { $0.standardizedFileURL.path.hasPrefix(prefix) }
+            saveIndex()
+        }
         return await rescan(reader: reader)
+    }
+
+    /// 该文件是否落在某个已导入文件夹内（由文件夹管理，不该单独列出）。
+    public func isCoveredByFolder(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        return index.folders.contains { path.hasPrefix($0.standardizedFileURL.path + "/") }
+    }
+
+    /// 单独导入若干文件（拖入单曲 / ⌘O 选文件）。已存在或被文件夹覆盖的
+    /// 文件计入 `duplicates` 并跳过；其余加入 `index.files` 后增量重扫。
+    @discardableResult
+    public func addFiles(
+        _ urls: [URL],
+        reader: MetadataReading = AVFoundationMetadataReader()
+    ) async -> FileImportReport {
+        let existingPaths = Set(index.tracks.map { $0.url.standardizedFileURL.path })
+        var duplicates = 0
+        var fresh: [URL] = []
+        for url in urls {
+            let file = url.standardizedFileURL
+            let path = file.path
+            // 被文件夹覆盖、已在曲库、已登记为单曲 → 视为"已存在"。
+            if isCoveredByFolder(file)
+                || existingPaths.contains(path)
+                || index.files.contains(where: { $0.standardizedFileURL.path == path }) {
+                duplicates += 1
+                continue
+            }
+            fresh.append(file)
+        }
+        guard !fresh.isEmpty else { return FileImportReport(added: 0, duplicates: duplicates) }
+        index.files.append(contentsOf: fresh)
+        saveIndex()
+        let report = await rescan(reader: reader)
+        return FileImportReport(added: report.added, duplicates: duplicates)
+    }
+
+    /// 从单曲管理里移除一个文件：注销其 URL 并从曲库删掉曲目（含播放列表
+    /// 引用与封面）。URL 已从 `index.files` 去掉，下次 rescan 不会再扫到它，
+    /// 所以不必记入 `removedTracks`——这样用户之后重新拖入同一首时能再次加入。
+    public func removeFile(_ url: URL) {
+        let file = url.standardizedFileURL
+        index.files.removeAll { $0.standardizedFileURL == file }
+        removeTracks { $0.url.standardizedFileURL == file }
     }
 
     /// Removes a folder and the tracks that live inside it. Playlist entries for
@@ -172,6 +237,9 @@ public final class LibraryStore {
             let path = $0.standardizedFileURL.path
             return path == folder.path || path.hasPrefix(prefix)
         }
+        // 单独登记且位于该文件夹内的文件也随之注销，否则下次 rescan 会
+        // 把它们当成单曲重新加回，违背"移除文件夹"的语义。
+        index.files.removeAll { $0.standardizedFileURL.path.hasPrefix(prefix) }
         unreadableURLs.removeAll { $0.standardizedFileURL.path.hasPrefix(prefix) }
         removeTracks { $0.url.standardizedFileURL.path.hasPrefix(prefix) }
     }
@@ -240,7 +308,7 @@ public final class LibraryStore {
 
     @discardableResult
     public func rescan(reader: MetadataReading = AVFoundationMetadataReader()) async -> ScanReport {
-        await rescan(folders: index.folders, scoped: false, reader: reader)
+        await rescan(folders: index.folders, files: index.files, scoped: false, reader: reader)
     }
 
     /// Rescans one imported folder. Tracks outside it are left exactly as they
@@ -254,15 +322,16 @@ public final class LibraryStore {
         guard index.folders.contains(where: { $0.standardizedFileURL == folder }) else {
             return .empty
         }
-        return await rescan(folders: [folder], scoped: true, reader: reader)
+        return await rescan(folders: [folder], files: [], scoped: true, reader: reader)
     }
 
     private func rescan(
         folders: [URL],
+        files: [URL],
         scoped: Bool,
         reader: MetadataReading
     ) async -> ScanReport {
-        guard !folders.isEmpty else {
+        guard !folders.isEmpty || !files.isEmpty else {
             if !scoped { unreadableURLs = [] }
             return .empty
         }
@@ -272,7 +341,7 @@ public final class LibraryStore {
             !scoped || prefixes.contains { url.standardizedFileURL.path.hasPrefix($0) }
         }
 
-        let result = await LibraryScanner.scan(folders: folders, reader: reader)
+        let result = await LibraryScanner.scan(folders: folders, files: files, reader: reader)
         unreadableURLs = scoped
             ? unreadableURLs.filter { !inScope($0) } + result.unreadable
             : result.unreadable
@@ -409,6 +478,14 @@ public final class LibraryStore {
         }
         if survivingRemoved.count != index.removedTracks.count {
             index.removedTracks = survivingRemoved
+        }
+        // 单独导入的文件若已从磁盘消失，其曲目已在上面被移除；注销登记，
+        // 避免它一直留在设置面板的单曲列表里。
+        let survivingFiles = index.files.filter {
+            manager.fileExists(atPath: $0.standardizedFileURL.path)
+        }
+        if survivingFiles.count != index.files.count {
+            index.files = survivingFiles
         }
         saveIndex()
         // Rename/move matches are the same file under a new path, so they are

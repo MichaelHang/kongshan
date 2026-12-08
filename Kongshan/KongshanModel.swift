@@ -48,6 +48,9 @@ final class KongshanModel: ObservableObject {
     /// 状态留在 @State 里会丢失，重开就退回「歌曲」。
     @Published var shelfMode: ShelfBrowseMode = .songs
     @Published var shelfGroupID: String?
+    /// 首次导入后唱片架要揭示的第一首 id。currentTrack 为 nil 时用它定位，
+    /// 用户一旦选歌就改认 currentTrack，见 RecordShelfView.currentCardID。
+    @Published var shelfRevealTrackID: String?
     @Published var statusMessage: String?
     /// 当前曲目的歌词。只解析本地同名 .lrc / 手动导入，不联网。
     @Published private(set) var activeLyrics: Lyrics?
@@ -62,6 +65,8 @@ final class KongshanModel: ObservableObject {
     @Published private(set) var appLanguage: String = "system"
     /// 曲库文件夹（已导入）。从 index 读，删除/添加后刷新。
     @Published private(set) var folders: [URL] = []
+    /// 单独导入的文件（拖入单曲 / ⌘O 选文件），从 index 读。
+    @Published private(set) var files: [URL] = []
 
     /// 音频引擎只认原生格式；FLAC/APE 等交给空山已有的转码队列。
     private let transcode: TranscodeQueue
@@ -104,6 +109,7 @@ final class KongshanModel: ObservableObject {
         miniAlwaysOnTop = library.settings.miniAlwaysOnTop
         appLanguage = library.settings.appLanguage
         folders = library.index.folders
+        files = library.index.files
         engine.setVolume(Float(volume))
         observeEngine()
         installKeyMonitor()
@@ -214,42 +220,80 @@ final class KongshanModel: ObservableObject {
     func promptImport() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
-        panel.canChooseFiles = false
+        panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
         panel.prompt = "导入"
-        panel.message = "选择包含音乐的文件夹"
+        panel.message = "选择音乐文件或包含音乐的文件夹"
         panel.begin { [weak self] response in
             guard response == .OK else { return }
             Task { @MainActor [weak self] in
-                await self?.importFolders(panel.urls)
+                await self?.importSelections(panel.urls)
             }
         }
     }
 
-    /// Finder 拖入的文件/文件夹：取其所在文件夹导入（曲库是文件夹级的）。
+    /// Finder 拖入：文件夹整夹导入，单个文件只导入它自己。
     func importDropped(_ urls: [URL]) {
+        Task { await importSelections(urls) }
+    }
+
+    /// 把一批选择按「文件夹 / 单曲」分流导入。先在 model 里判断文件是否已被
+    /// 文件夹覆盖或已在曲库（同步、便宜），这样"已经存在"的提示不依赖扫描。
+    private func importSelections(_ urls: [URL]) async {
+        guard !isScanning else { return }
+        let wasEmpty = tracks.isEmpty
         let manager = FileManager.default
-        let folders = urls.compactMap { url -> URL? in
+        var folders: [URL] = []
+        var singleFiles: [URL] = []
+        for url in urls {
             var isDirectory: ObjCBool = false
-            guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
-            return isDirectory.boolValue ? url : url.deletingLastPathComponent()
+            guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
+            if isDirectory.boolValue {
+                folders.append(url.standardizedFileURL)
+            } else if AudioFormatSupport.supportedExtensions.contains(url.pathExtension.lowercased()) {
+                singleFiles.append(url.standardizedFileURL)
+            }
         }
-        let unique = Array(Set(folders.map(\.standardizedFileURL)))
-        guard !unique.isEmpty else { return }
-        Task { await importFolders(unique) }
+        folders = Array(Set(folders))
+        guard !folders.isEmpty || !singleFiles.isEmpty else { return }
+
+        isScanning = true
+        defer { isScanning = false }
+
+        var added = 0
+        var duplicates = 0
+        // 先登记文件夹，再导入单曲：这样紧随其后的单曲会被识别为
+        // "已被文件夹覆盖"而跳过，不会在文件管理里重复出现。
+        for url in folders {
+            added += (await library.addFolder(url)).added
+        }
+        if !singleFiles.isEmpty {
+            let report = await library.addFiles(singleFiles)
+            added += report.added
+            duplicates += report.duplicates
+        }
+        refreshLibrary()
+
+        var parts: [String] = []
+        if added > 0 { parts.append("已放入 \(added) 首") }
+        if duplicates > 0 { parts.append("\(duplicates) 首已存在") }
+        say(parts.isEmpty ? "没有发现新的音乐" : parts.joined(separator: "，"))
+
+        // 首次导入（曲库从空到有）自动展开唱片架，让用户亲眼看到刚放进去的
+        // 唱片——否则主页几乎无变化，只有一行一闪而过的状态文字，难以确认成功。
+        // 定位到第一首：借 shelfRevealTrackID 指路，不改 currentTrack（不会误标
+        // 「正在播放」）；用户之后选歌即让位给唱片架的正常定位逻辑。
+        if wasEmpty && added > 0 {
+            shelfMode = .songs
+            shelfGroupID = nil
+            shelfQuery = ""
+            shelfRevealTrackID = tracks.first?.id.uuidString
+            withAnimation(.easeOut(duration: 0.22)) { showsShelf = true }
+        }
     }
 
     func importFolders(_ urls: [URL]) async {
-        guard !isScanning else { return }
-        isScanning = true
-        defer { isScanning = false }
-        var added = 0
-        for url in urls {
-            let report = await library.addFolder(url)
-            added += report.added
-        }
-        refreshLibrary()
-        say(added > 0 ? "已放入 \(added) 首" : "没有发现新的音乐")
+        await importSelections(urls)
     }
 
     func rescan() async {
@@ -278,7 +322,6 @@ final class KongshanModel: ObservableObject {
         }.map(\.id))
 
         library.removeFolder(folder)
-        folders = library.index.folders
         refreshLibrary()
 
         if let current = currentTrack, removedIDs.contains(current.id) {
@@ -295,8 +338,43 @@ final class KongshanModel: ObservableObject {
         say("已移除文件夹及其中的 \(removedIDs.count) 首")
     }
 
+    /// 设置面板「文件管理」里列出的单曲：只显示没被任何导入文件夹覆盖的，
+    /// 被覆盖的单曲归文件夹管理，这里不重复出现。
+    var managedFiles: [URL] {
+        files.filter { !library.isCoveredByFolder($0) }
+    }
+
+    /// 从单曲管理移除一个文件。当前曲目若正是它则停播，播放队列里对应的
+    /// ID 一并剔除，行为与 removeFolder 一致。
+    func removeFile(_ url: URL) {
+        let file = url.standardizedFileURL
+        let removedIDs = Set(library.index.tracks.filter {
+            $0.url.standardizedFileURL == file
+        }.map(\.id))
+
+        library.removeFile(file)
+        refreshLibrary()
+
+        if let current = currentTrack, removedIDs.contains(current.id) {
+            engine.unload()
+            currentTrack = nil
+            activeLyrics = nil
+            mediaSession.sync()
+        }
+        if !removedIDs.isEmpty {
+            let remaining = queue.trackIDs.filter { !removedIDs.contains($0) }
+            queue.replace(with: remaining, startAt: 0)
+            saveSession()
+        }
+        say("已移除单曲")
+    }
+
     private func refreshLibrary() {
         tracks = library.index.tracks
+        // 导入（拖入 / ⌘O）与重新扫描也会改变 index.folders / files，必须
+        // 同步镜像到 @Published 属性，否则设置面板看不到新导入的内容。
+        folders = library.index.folders
+        files = library.index.files
         guard let id = currentTrack?.id,
               let updated = tracks.first(where: { $0.id == id }) else { return }
         currentTrack = updated

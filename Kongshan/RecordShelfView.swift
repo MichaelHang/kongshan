@@ -422,8 +422,9 @@ struct RecordShelfView: View {
     }
 
     /// 打开/切换时滚动到的目标：歌曲模式是当前曲目，专辑/歌手模式是它所属的分组。
+    /// 没有当前曲目时（首次导入自动展开的场景）回退到揭示目标，定位到第一首。
     private var currentCardID: String? {
-        guard let track = model.currentTrack else { return nil }
+        guard let track = model.currentTrack else { return model.shelfRevealTrackID }
         if selectedGroup != nil || mode == .songs { return track.id.uuidString }
         switch mode {
         case .albums: return albumKey(track)

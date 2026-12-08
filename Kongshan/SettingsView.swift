@@ -6,15 +6,18 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var model: KongshanModel
     @State private var folderToRemove: URL?
+    @State private var fileToRemove: URL?
 
     var body: some View {
         Form {
+            importSection
             librarySection
+            filesSection
             languageSection
             miniSection
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 360)
+        .frame(width: 480, height: 480)
         .alert("移除文件夹", isPresented: Binding(
             get: { folderToRemove != nil },
             set: { if !$0 { folderToRemove = nil } }
@@ -26,6 +29,38 @@ struct SettingsView: View {
             }
         } message: {
             Text("其中的歌曲会从曲库移除，播放列表里的引用也会清掉；磁盘上的文件不会删除。")
+        }
+        .alert("移除单曲", isPresented: Binding(
+            get: { fileToRemove != nil },
+            set: { if !$0 { fileToRemove = nil } }
+        )) {
+            Button("取消", role: .cancel) { fileToRemove = nil }
+            Button("移除", role: .destructive) {
+                if let file = fileToRemove { model.removeFile(file) }
+                fileToRemove = nil
+            }
+        } message: {
+            Text("这首歌会从曲库移除，但磁盘上的文件不会删除。")
+        }
+    }
+
+    // MARK: - 导入
+
+    private var importSection: some View {
+        Section {
+            HStack {
+                Spacer()
+                Button { model.promptImport() } label: {
+                    Label("添加音乐…", systemImage: "plus")
+                }
+                .disabled(model.isScanning)
+                Spacer()
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("导入音乐")
+        } footer: {
+            Text("可选择音乐文件或文件夹；单曲进入「文件」，文件夹里的歌曲归入「曲库」。")
         }
     }
 
@@ -47,20 +82,31 @@ struct SettingsView: View {
                     )
                 }
             }
-            HStack {
-                Button { model.promptImport() } label: {
-                    Label("添加文件夹…", systemImage: "plus")
-                }
-                .disabled(model.isScanning)
-                Button { Task { await model.rescan() } } label: {
-                    Label("重新扫描", systemImage: "arrow.clockwise")
-                }
-                .disabled(model.isScanning || model.folders.isEmpty)
+            Button { Task { await model.rescan() } } label: {
+                Label("重新扫描", systemImage: "arrow.clockwise")
             }
+            .disabled(model.isScanning || model.folders.isEmpty)
         } header: {
             Text("曲库")
-        } footer: {
-            Text("移除文件夹只影响空山的曲库，不会删除磁盘文件。")
+        }
+    }
+
+    // MARK: - 文件管理
+
+    private var filesSection: some View {
+        Section {
+            if model.managedFiles.isEmpty {
+                Text("没有单独导入的文件")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(model.managedFiles, id: \.self) { file in
+                    FileRow(url: file, onRemove: { fileToRemove = file })
+                }
+            }
+        } header: {
+            Text("文件")
         }
     }
 
@@ -128,6 +174,35 @@ private struct FolderRow: View {
             }
             .buttonStyle(.borderless)
             .help("移除文件夹")
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+/// 一个单独导入的文件。
+private struct FileRow: View {
+    let url: URL
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "music.note")
+                .foregroundStyle(Color(hex: "#E9A56B"))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(url.lastPathComponent)
+                    .lineLimit(1)
+                Text(url.path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Button(role: .destructive, action: onRemove) {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .help("移除单曲")
         }
         .padding(.vertical, 4)
     }
