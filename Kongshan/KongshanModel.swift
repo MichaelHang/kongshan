@@ -184,7 +184,7 @@ final class KongshanModel: ObservableObject {
         return lyrics.isSynced || displayDuration > 0
     }
 
-    /// 当前句及其上下文，最多 4 行：上一句、当前句、下一句、再下一句。
+    /// 当前句及其上下文，最多 6 行：上一句、当前句、其后四句。
     /// 无时间戳的纯文本歌词按播放比例推进。
     var lyricWindow: [(text: String, style: Int)] {
         guard let lyrics = activeLyrics, hasLyrics else { return [] }
@@ -195,9 +195,10 @@ final class KongshanModel: ObservableObject {
         } else {
             current = min(lines.count - 1, Int(progress * Double(lines.count)))
         }
-        // 固定 4 个槽位：上一句 / 当前句 / 下一句 / 再下一句。
-        // 当前句永远落在第 2 行，不会因切到开头几行而上下跳动。
-        return (0..<4).map { slot in
+        // 固定 6 个槽位：上一句 / 当前句 / 其后四句。
+        // 当前句永远落在第 2 行，不会因切到开头几行而上下跳动；
+        // 新增的两行加在下方，只做预告，当前句的屏幕位置保持不变。
+        return (0..<6).map { slot in
             let index = current - 1 + slot
             let text = index >= 0 && index < lines.count ? lines[index].text : ""
             return (text: text, style: slot)

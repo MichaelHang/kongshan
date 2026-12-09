@@ -70,7 +70,9 @@ struct NowPlayingView: View {
                     if model.hasLyrics {
                         LyricsPanel(rows: model.lyricWindow)
                             .frame(width: 440, height: 424)
-                            .offset(x: 200, y: -78)
+                            // 从 4 行扩到 6 行后内容顶部上移 42pt；这里补回 42，
+                            // 让当前句仍停在原来的屏幕位置，只往下长两行预告。
+                            .offset(x: 200, y: -36)
                             .transition(.opacity.animation(.easeInOut(duration: 0.45)))
                     }
                 }
@@ -162,7 +164,7 @@ struct NowPlayingView: View {
         }
     }
 
-    /// 右侧歌词：4 行固定位置，当前句琥珀高亮。wide 442pt 左边缘对齐。
+    /// 右侧歌词：6 行固定位置，当前句琥珀高亮，越往后越淡。
     private struct LyricsPanel: View {
         let rows: [(text: String, style: Int)]
 
@@ -176,15 +178,17 @@ struct NowPlayingView: View {
                         .frame(width: 440, height: 42, alignment: .center)
                 }
             }
-            .frame(width: 440, height: 168, alignment: .center)
+            .frame(width: 440, height: 252, alignment: .center)
         }
 
         private func font(for style: Int) -> Font {
             switch style {
-            case 1: return KongshanTheme.title(26)
-            case 2: return KongshanTheme.body(19)
+            case 1: return KongshanTheme.title(26)   // 当前句
+            case 2: return KongshanTheme.body(19)    // 下一句
             case 3: return KongshanTheme.body(17)
-            default: return KongshanTheme.body(18)
+            case 4: return KongshanTheme.body(16)
+            case 5: return KongshanTheme.body(15)
+            default: return KongshanTheme.body(18)   // 上一句
             }
         }
 
@@ -193,6 +197,8 @@ struct NowPlayingView: View {
             case 1: return KongshanTheme.amberBright
             case 2: return Color.white.opacity(0.5)
             case 3: return Color.white.opacity(0.22)
+            case 4: return Color.white.opacity(0.16)
+            case 5: return Color.white.opacity(0.12)
             default: return Color.white.opacity(0.25)
             }
         }
