@@ -77,7 +77,11 @@ public struct FFprobeReader {
         guard let ffprobe = FFmpegLocator.ffprobe(for: ffmpeg, environment: environment) else {
             return nil
         }
+        return duration(of: url, ffprobe: ffprobe)
+    }
 
+    /// ffprobe 已经定位时直接用（扫描器每轮只查找一次，不逐文件重找）。
+    public static func duration(of url: URL, ffprobe: URL) -> TimeInterval? {
         let process = Process()
         process.executableURL = ffprobe
         process.arguments = [

@@ -73,8 +73,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             button?.image = Self.placeholder
             Task { @MainActor [weak self] in
-                guard let self, self.requestedTrackID == id else { return }
-                guard let image = await KongshanCover.loadImage(for: url) else { return }
+                guard let self else { return }
+                let image = await KongshanCover.loadImage(for: url)
+                // 先等解码完成，再核对是不是还是这首歌：快速切歌时先完成的
+                // 旧解码不能盖回新封面。
+                guard self.requestedTrackID == id, let image else { return }
                 self.item.button?.image = Self.squareCover(image)
             }
         }

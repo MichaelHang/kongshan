@@ -382,7 +382,12 @@ public final class LibraryStore {
             }
         }
 
-        let result = await LibraryScanner.scan(folders: folders, files: files, known: known, reader: reader)
+        // 回退格式（ape 等）的时长靠 ffprobe 补：有 ffmpeg 才找 ffprobe，
+        // 找不到就维持时长 0，其余逻辑不变。
+        let ffmpegURL = FFmpegLocator.find(customPath: settings.ffmpegPath)
+        let ffprobe = ffmpegURL.flatMap { FFmpegLocator.ffprobe(for: $0) }
+        let result = await LibraryScanner.scan(
+            folders: folders, files: files, known: known, reader: reader, ffprobe: ffprobe)
         if forceFullRead { index.scanVersion = LibraryScanner.scanVersion }
         unreadableURLs = scoped
             ? unreadableURLs.filter { !inScope($0) } + result.unreadable
@@ -421,9 +426,11 @@ public final class LibraryStore {
                 rebuild.append(scanned)
                 continue
             }
-            let unchanged = existing.fileSize == scanned.fileSize && existing.modifiedAt == scanned.modifiedAt
             // 正常情况下 stat 一致的原生文件已被扫描器跳过，走不到这里；这个
             // 分支现在只接住回退格式（ape 等，构建本来就便宜，不改它们）。
+            let sameSize = existing.fileSize == scanned.fileSize
+            let sameTime = existing.modifiedAt == scanned.modifiedAt
+            let unchanged = sameSize && sameTime
             if unchanged && existing.artworkFileName != nil {
                 var keep = existing
                 keep.isMissing = false

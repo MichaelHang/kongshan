@@ -86,7 +86,8 @@ public enum LibraryScanner {
         folders: [URL],
         files: [URL] = [],
         known: [String: KnownFile] = [:],
-        reader: MetadataReading = AVFoundationMetadataReader()
+        reader: MetadataReading = AVFoundationMetadataReader(),
+        ffprobe: URL? = nil
     ) async -> ScanResult {
         let manager = FileManager.default
 
@@ -113,13 +114,13 @@ public enum LibraryScanner {
         }
         urls.sort { $0.url.path < $1.url.path }
 
-        // Phase 2: decide which native files need a metadata read at all.
-        // Fallback formats are never read here (TrackFactory builds them from
-        // filename + stat), so only native files participate in the skip.
+        // Phase 2: decide which files need a read at all. Native files read
+        // full metadata through AVFoundation; fallback formats (ape 等) 只补
+        // ffprobe 时长——AVFoundation 打不开它们，标签解析是另一套格式族。
+        // Both participate in the stat skip: an unchanged file is never read.
         var unchangedPaths = Set<String>()
-        var readTargets: [(index: Int, url: URL)] = []
+        var readTargets: [(index: Int, url: URL, native: Bool)] = []
         for (index, file) in urls.enumerated() {
-            guard AudioFormatSupport.isNative(file.url) else { continue }
             let path = file.url.path
             if let entry = known[path],
                file.fileSize > 0,
@@ -128,20 +129,25 @@ public enum LibraryScanner {
                 unchangedPaths.insert(path)
                 continue
             }
-            readTargets.append((index, file.url))
+            readTargets.append((index, file.url, AudioFormatSupport.isNative(file.url)))
         }
 
-        // Phase 3: read metadata for the survivors, at most maxConcurrentReads
-        // in flight; each completion feeds the next queued file.
+        // Phase 3: read the survivors, at most maxConcurrentReads in flight;
+        // each completion feeds the next queued file.
         var byIndex: [Int: AudioMetadata] = [:]
         var artworkByPath: [String: Data] = [:]
         await withTaskGroup(of: (Int, AudioMetadata?).self) { group in
             var pending = readTargets.makeIterator()
             var inFlight = 0
-            while inFlight < maxConcurrentReads, let target = pending.next() {
-                group.addTask { (target.index, await reader.read(url: target.url)) }
+            func addNext() {
+                guard let target = pending.next() else { return }
+                group.addTask {
+                    (target.index, await Self.readMetadata(
+                        url: target.url, native: target.native, reader: reader, ffprobe: ffprobe))
+                }
                 inFlight += 1
             }
+            while inFlight < maxConcurrentReads { addNext() }
             while let (index, metadata) = await group.next() {
                 if let metadata {
                     byIndex[index] = metadata
@@ -149,9 +155,8 @@ public enum LibraryScanner {
                         artworkByPath[urls[index].url.path] = artwork
                     }
                 }
-                if let target = pending.next() {
-                    group.addTask { (target.index, await reader.read(url: target.url)) }
-                }
+                inFlight -= 1
+                addNext()
             }
         }
 
@@ -167,7 +172,9 @@ public enum LibraryScanner {
                     unreadable.append(file.url)
                 }
             } else {
-                tracks.append(TrackFactory.make(url: file.url, metadata: nil))
+                // 回退格式读不到元数据也照常入库（文件名解析兜底），所以
+                // 永远不算 unreadable。
+                tracks.append(TrackFactory.make(url: file.url, metadata: byIndex[index]))
             }
         }
         return ScanResult(
@@ -175,6 +182,23 @@ public enum LibraryScanner {
             unreadable: unreadable,
             unchangedPaths: unchangedPaths,
             artworkByPath: artworkByPath)
+    }
+
+    /// 原生格式读全套元数据；回退格式只补时长（AVFoundation 打不开它们，
+    /// ffprobe 能给出 duration；标签解析不在范围）。ffprobe 缺失或读取
+    /// 失败都返回 nil，回退格式照常以文件名解析入库。
+    private static func readMetadata(
+        url: URL,
+        native: Bool,
+        reader: MetadataReading,
+        ffprobe: URL?
+    ) async -> AudioMetadata? {
+        if native {
+            return await reader.read(url: url)
+        }
+        guard let ffprobe else { return nil }
+        let duration = FFprobeReader.duration(of: url, ffprobe: ffprobe)
+        return duration.map { AudioMetadata(duration: $0) }
     }
 
     private static func collectFiles(in folders: [URL]) -> [ScannedFile] {

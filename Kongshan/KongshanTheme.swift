@@ -18,34 +18,14 @@ enum KongshanTheme {
     /// 设计稿环境光的基色（radial gradient 中心 #D9783D）。
     static let glow = Color(hex: "#D9783D")
 
-    static let titleFont = "Inter Tight"
-    static let bodyFont = "Inter"
-
+    /// 界面字体就是系统字体（SF Pro）。曾按名字引用 Inter / Inter Tight，
+    /// 但字体文件从未随 App 分发、用户机器上也没装过——实际渲染一直是
+    /// .system 回退分支，干脆删掉名字查找，显式声明现实。
     static func title(_ size: CGFloat) -> Font {
-        font(titleFont, size: size, weight: .semibold, fallback: .title)
+        .system(size: size, weight: .semibold, design: .default)
     }
     static func body(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        font(bodyFont, size: size, weight: weight, fallback: .body)
-    }
-    /// 系统没有 Inter 时退回 SF Pro，字重与字号保持一致。
-    private static func font(
-        _ name: String,
-        size: CGFloat,
-        weight: Font.Weight,
-        fallback: Font.TextStyle
-    ) -> Font {
-        if NSFont(name: "\(name)-\(postscript(weight))", size: size) != nil {
-            return .custom("\(name)-\(postscript(weight))", size: size)
-        }
-        return .system(size: size, weight: weight, design: .default)
-    }
-    private static func postscript(_ weight: Font.Weight) -> String {
-        switch weight {
-        case .semibold: return "SemiBold"
-        case .medium: return "Medium"
-        case .bold: return "Bold"
-        default: return "Regular"
-        }
+        .system(size: size, weight: weight, design: .default)
     }
 }
 

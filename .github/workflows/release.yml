@@ -31,11 +31,14 @@ jobs:
         run: xcodebuild -version
 
       # tag → MARKETING_VERSION；CURRENT_PROJECT_VERSION 用 CI 运行序号递增。
+      # 手工输入的 tag 经环境变量进入脚本，不直接插值，避免 shell 注入。
       - name: Resolve version
         id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ -n "${{ inputs.tag }}" ]]; then
-            VERSION="${{ inputs.tag }}"
+          if [[ -n "$INPUT_TAG" ]]; then
+            VERSION="$INPUT_TAG"
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             VERSION="$GITHUB_REF_NAME"
           else

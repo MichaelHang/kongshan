@@ -85,6 +85,9 @@ final class KongshanModel: ObservableObject {
     /// 转码停掉，把 ffmpeg 让给新歌。
     private var pendingTranscode: Track?
     private var cancellables = Set<AnyCancellable>()
+    /// 扫描期间的导入先排队，扫完自动接续（否则启动重扫的窗口里拖入/⌘O
+    /// 完全没反应，像坏了）。
+    private var pendingImportURLs: [URL] = []
     private var statusTask: Task<Void, Never>?
     /// 设置的延迟落盘任务，见 updateSettings。
     private var settingsSaveTask: Task<Void, Never>?
@@ -257,7 +260,10 @@ final class KongshanModel: ObservableObject {
     /// 把一批选择按「文件夹 / 单曲」分流导入。先在 model 里判断文件是否已被
     /// 文件夹覆盖或已在曲库（同步、便宜），这样"已经存在"的提示不依赖扫描。
     private func importSelections(_ urls: [URL]) async {
-        guard !isScanning else { return }
+        guard !isScanning else {
+            pendingImportURLs.append(contentsOf: urls)
+            return
+        }
         let wasEmpty = tracks.isEmpty
         let manager = FileManager.default
         var folders: [URL] = []
@@ -307,6 +313,7 @@ final class KongshanModel: ObservableObject {
             shelfRevealTrackID = tracks.first?.id.uuidString
             withAnimation(.easeOut(duration: 0.22)) { showsShelf = true }
         }
+        drainPendingImport()
     }
 
     func importFolders(_ urls: [URL]) async {
@@ -320,6 +327,16 @@ final class KongshanModel: ObservableObject {
         let report = await library.rescan()
         refreshLibrary()
         if report.added > 0 { say("已放入 \(report.added) 首") }
+        drainPendingImport()
+    }
+
+    /// 扫描结束后接手排队中的导入。直接转给 importSelections：若此刻仍在
+    /// 扫描（比如两次导入叠加），它会再排回队列，不会丢。
+    private func drainPendingImport() {
+        guard !pendingImportURLs.isEmpty else { return }
+        let urls = pendingImportURLs
+        pendingImportURLs = []
+        Task { await self.importSelections(urls) }
     }
 
     func trackCount(in folder: URL) -> Int {
@@ -340,6 +357,16 @@ final class KongshanModel: ObservableObject {
             $0.url.path.hasPrefix(prefix)
         }.map(\.id))
 
+        // 移除的曲目若正在转码 / 排队，停掉并清掉准备标记——否则转码完成后
+        // preparingID 还指着它，会把刚移除的歌播出来。
+        if let pending = pendingTranscode, removedIDs.contains(pending.id) {
+            transcode.cancel(pending)
+            pendingTranscode = nil
+        }
+        if let prep = preparingID, removedIDs.contains(prep) {
+            preparingID = nil
+        }
+
         library.removeFolder(folder)
         refreshLibrary()
 
@@ -351,7 +378,11 @@ final class KongshanModel: ObservableObject {
         }
         if !removedIDs.isEmpty {
             let remaining = queue.trackIDs.filter { !removedIDs.contains($0) }
-            queue.replace(with: remaining, startAt: 0)
+            // 游标留在当前曲目（若它还在），避免「下一首」跳回列表开头。
+            let cursor = currentTrack.flatMap { current in
+                remaining.firstIndex(of: current.id)
+            } ?? 0
+            queue.replace(with: remaining, startAt: cursor)
             saveSession()
         }
         say("已移除文件夹及其中的 \(removedIDs.count) 首")
@@ -371,6 +402,15 @@ final class KongshanModel: ObservableObject {
             $0.url.path == file.path
         }.map(\.id))
 
+        // 与 removeFolder 相同：停掉被移除曲目的转码，清掉准备标记。
+        if let pending = pendingTranscode, removedIDs.contains(pending.id) {
+            transcode.cancel(pending)
+            pendingTranscode = nil
+        }
+        if let prep = preparingID, removedIDs.contains(prep) {
+            preparingID = nil
+        }
+
         library.removeFile(file)
         refreshLibrary()
 
@@ -382,7 +422,10 @@ final class KongshanModel: ObservableObject {
         }
         if !removedIDs.isEmpty {
             let remaining = queue.trackIDs.filter { !removedIDs.contains($0) }
-            queue.replace(with: remaining, startAt: 0)
+            let cursor = currentTrack.flatMap { current in
+                remaining.firstIndex(of: current.id)
+            } ?? 0
+            queue.replace(with: remaining, startAt: cursor)
             saveSession()
         }
         say("已移除单曲")
@@ -634,6 +677,9 @@ final class KongshanModel: ObservableObject {
         do {
             try engine.load(url: url)
         } catch {
+            // load 可能在停掉旧播放之前就抛出：失败时统一卸载，否则界面显示
+            // 新歌、声音还是上一首，播放/暂停键操作的都是旧歌。
+            unloadEngine()
             say("无法播放《\(track.title)》")
             return
         }
@@ -757,11 +803,20 @@ final class KongshanModel: ObservableObject {
 
     /// 返回 true 表示快捷键已消费（不继续派发）。
     private func handle(keyCode: UInt16, characters: String?, flags: UInt) -> Bool {
-        // 搜索框里打字不触发播放快捷键。
-        if let field = NSApp.keyWindow?.firstResponder,
-           field is NSTextField || field is NSTextView { return false }
         let modifiers = NSEvent.ModifierFlags(rawValue: flags)
 
+        // ⌘K / ⌘O 是全局呼出，搜索框聚焦时也要生效（否则唱片架收不掉）。
+        if modifiers.contains(.command) && characters == "k" {
+            showsShelf.toggle()
+            return true
+        }
+        if modifiers.contains(.command) && characters == "o" {
+            promptImport()
+            return true
+        }
+        // 其余按键不打扰文本输入。
+        if let field = NSApp.keyWindow?.firstResponder,
+           field is NSTextField || field is NSTextView { return false }
         if modifiers.contains(.command) && characters == "k" {
             showsShelf.toggle()
             return true

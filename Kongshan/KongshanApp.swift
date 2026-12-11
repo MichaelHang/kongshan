@@ -190,6 +190,9 @@ struct KongshanRootView: View {
             // 飞行封面盖在最上层；起点/终点 frame 都在下面这个坐标系里度量。
             if let flight = model.coverFlight {
                 CoverFlightView(model: model, flight: flight)
+                    // 连续选歌时强制重建：否则 @State progress 停在上一次的 1，
+                    // 新飞行不播动画、直接出现在终点。
+                    .id(flight.id)
                     .zIndex(20)
             }
         }

@@ -20,6 +20,8 @@ public final class PlayerEngine: ObservableObject {
     /// the first window frame instant and playback startup predictable.
     private var engine: AVAudioEngine?
     private let playerNode = AVAudioPlayerNode()
+    /// 设备变化通知的观察者，ensureEngine 创建引擎时注册。
+    private var configurationObserver: NSObjectProtocol?
 
     public init() {}
 
@@ -34,6 +36,9 @@ public final class PlayerEngine: ObservableObject {
 
     deinit {
         positionTimer?.invalidate()
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
         if let engine {
             engine.stop()
         }
@@ -43,8 +48,21 @@ public final class PlayerEngine: ObservableObject {
         if let engine { return engine }
         let engine = AVAudioEngine()
         engine.attach(playerNode)
+        // 拔耳机这类设备变化会让 AVAudioEngine 自行停止：就地暂停，而不是
+        // 界面显示播放中、实际已经无声。下次播放会重新 start 引擎并续播。
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
         self.engine = engine
         return engine
+    }
+
+    /// 设备变化后引擎已停：把状态落到「已暂停」，停在当前位置。
+    private func handleConfigurationChange() {
+        guard isPlaying else { return }
+        pause()
     }
 
     // MARK: - Controls

@@ -133,16 +133,9 @@ struct NowPlayingView: View {
         }
         .frame(width: 1080, height: 660)
         .clipped()
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            var urls: [URL] = []
-            for provider in providers {
-                let semaphore = DispatchSemaphore(value: 0)
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    if let url { urls.append(url) }
-                    semaphore.signal()
-                }
-                semaphore.wait()
-            }
+        // macOS 14 的拖放入口：框架把文件 URL 解码好再回调，不用再手动
+        // 配信号量阻塞主线程等 provider。
+        .dropDestination(for: URL.self) { urls, _ in
             model.importDropped(urls)
             return !urls.isEmpty
         }

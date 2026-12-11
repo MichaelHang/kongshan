@@ -40,7 +40,7 @@ public final class TranscodeQueue {
 
     /// 转码缓存的磁盘上限。超过后从最旧的文件开始删，削到容量的 3/4。
     /// 缓存可再生，自动清理不需要设置界面；上限调这个常量即可。
-    static let cacheByteCap: Int64 = 10 * 1024 * 1024 * 1024
+    static let cacheByteCap: Int64 = 1 * 1024 * 1024 * 1024
 
     private let cacheRoot: URL
     private let worker = DispatchQueue(label: "com.local.kongshan.transcode", qos: .utility)
