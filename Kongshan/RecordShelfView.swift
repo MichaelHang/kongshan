@@ -172,6 +172,11 @@ struct RecordShelfView: View {
     }
 
     var body: some View {
+        // 分组要对全库排序，一次几毫秒。整个 body 只在这里求值一遍再往下传：
+        // 之前 selectedGroup / cards 是计算属性，header、cards、scrollScope 各查
+        // 一次，二级页一次 body 要分组 6 次。
+        let group = selectedGroup
+        let list = cards(in: group)
         ZStack {
             KongshanTheme.background
 
@@ -185,11 +190,11 @@ struct RecordShelfView: View {
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                header
+                header(group)
 
                 // 唱片 + 隔板合成一组，在标题下方的剩余空间里垂直居中。
                 VStack(spacing: 0) {
-                    shelfContent
+                    shelfContent(list, group: group)
 
                     Rectangle()
                         .fill(LinearGradient(
@@ -209,10 +214,10 @@ struct RecordShelfView: View {
 
     // MARK: - 头部：标题 / segmented / 副标题 / 搜索
 
-    private var header: some View {
+    private func header(_ group: ShelfGroup?) -> some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 8) {
-                if let group = selectedGroup {
+                if let group {
                     // 二级页不额外加返回按钮，标题本身就是返回入口。
                     Button { model.shelfGroupID = nil } label: {
                         HStack(spacing: 8) {
@@ -258,7 +263,7 @@ struct RecordShelfView: View {
                     .background(KongshanTheme.surface)
                     .clipShape(RoundedRectangle(cornerRadius: 7))
 
-                    Text(selectedGroup?.subtitle ?? mode.hint)
+                    Text(group?.subtitle ?? mode.hint)
                         .font(KongshanTheme.body(13))
                         .foregroundColor(KongshanTheme.secondary)
                 }
@@ -271,7 +276,7 @@ struct RecordShelfView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14))
                         .foregroundColor(.white.opacity(0.6))
-                    TextField(selectedGroup == nil ? mode.searchPlaceholder : "搜索歌曲", text: $model.shelfQuery)
+                    TextField(group == nil ? mode.searchPlaceholder : "搜索歌曲", text: $model.shelfQuery)
                         .textFieldStyle(.plain)
                         .font(KongshanTheme.body(13))
                         .foregroundColor(.white)
@@ -304,12 +309,14 @@ struct RecordShelfView: View {
 
     // MARK: - 列表
 
+    /// `list` / `group` 由 body 求值一次后传入，这里不再自己分组。
     @ViewBuilder
-    private var shelfContent: some View {
-        let list = cards
+    private func shelfContent(_ list: [ShelfCard], group: ShelfGroup?) -> some View {
         if list.isEmpty {
-            emptyView
+            emptyView(inGroup: group != nil)
         } else {
+            // 与下方 .id / .task(id:) 的标识同源：切换模式、进出二级时都会变。
+            let scrollScope = group?.id ?? mode.rawValue
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     // 所有模式统一懒加载：专辑有 287 组、歌手 154 组，用普通 HStack
@@ -378,7 +385,7 @@ struct RecordShelfView: View {
                 // 不同 layout 时机：首帧已有尺寸就直接落位，晚到的懒加载视图由后两拍
                 // 修正。三拍都在 220ms 内，用户几乎无感。
                 .task(id: scrollScope) {
-                    guard let id = currentCardID else { return }
+                    guard let id = currentCardID(in: group) else { return }
                     proxy.scrollTo(id, anchor: .center)
                     try? await Task.sleep(nanoseconds: 80_000_000)
                     proxy.scrollTo(id, anchor: .center)
@@ -389,12 +396,12 @@ struct RecordShelfView: View {
         }
     }
 
-    private var emptyView: some View {
+    private func emptyView(inGroup: Bool) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "opticaldisc")
                 .font(.system(size: 46, weight: .light))
                 .foregroundColor(KongshanTheme.amber.opacity(0.55))
-            Text(emptyMessage)
+            Text(emptyMessage(inGroup: inGroup))
                 .font(KongshanTheme.body(14, weight: .medium))
                 .foregroundColor(KongshanTheme.text)
             if model.tracks.isEmpty {
@@ -407,9 +414,9 @@ struct RecordShelfView: View {
         .frame(width: 1080, height: 280)
     }
 
-    private var emptyMessage: String {
+    private func emptyMessage(inGroup: Bool) -> String {
         if model.tracks.isEmpty { return "唱片架是空的，先导入音乐" }
-        if selectedGroup != nil { return "没有匹配的歌曲" }
+        if inGroup { return "没有匹配的歌曲" }
         switch mode {
         case .songs: return "没有匹配的唱片"
         case .albums: return "没有匹配的专辑"
@@ -417,15 +424,11 @@ struct RecordShelfView: View {
         }
     }
 
-    private var scrollScope: String {
-        selectedGroup?.id ?? mode.rawValue
-    }
-
     /// 打开/切换时滚动到的目标：歌曲模式是当前曲目，专辑/歌手模式是它所属的分组。
     /// 没有当前曲目时（首次导入自动展开的场景）回退到揭示目标，定位到第一首。
-    private var currentCardID: String? {
+    private func currentCardID(in group: ShelfGroup?) -> String? {
         guard let track = model.currentTrack else { return model.shelfRevealTrackID }
-        if selectedGroup != nil || mode == .songs { return track.id.uuidString }
+        if group != nil || mode == .songs { return track.id.uuidString }
         switch mode {
         case .albums: return albumKey(track)
         case .artists: return artistKey(track)
@@ -433,11 +436,11 @@ struct RecordShelfView: View {
         }
     }
 
-    private var cards: [ShelfCard] {
+    private func cards(in group: ShelfGroup?) -> [ShelfCard] {
         let query = model.shelfQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 二级：列出该专辑/歌手的全部歌曲，点选即播并收起浮层。
-        if let group = selectedGroup {
+        if let group {
             let tracks = group.tracks.filter { query.isEmpty || matches($0, query) }
             return tracks.map { track in
                 ShelfCard(

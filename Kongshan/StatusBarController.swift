@@ -68,13 +68,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         let id = track.id
         requestedTrackID = id
-        if let cached = KongshanCover.cachedImage(for: url, displayedSize: 16) {
+        if let cached = KongshanCover.cachedImage(for: url) {
             button?.image = Self.squareCover(cached)
         } else {
             button?.image = Self.placeholder
             Task { @MainActor [weak self] in
                 guard let self, self.requestedTrackID == id else { return }
-                guard let image = await KongshanCover.loadImage(for: url, displayedSize: 16) else { return }
+                guard let image = await KongshanCover.loadImage(for: url) else { return }
                 self.item.button?.image = Self.squareCover(image)
             }
         }

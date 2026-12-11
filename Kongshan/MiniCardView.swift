@@ -1,4 +1,5 @@
 import AppKit
+import KongshanCore
 import SwiftUI
 
 /// 悬浮小卡片 · 420×78。毛玻璃 + 封面缩略 + 曲名 + 播放键 + 模式键 + 贴底进度。
@@ -6,6 +7,9 @@ import SwiftUI
 struct MiniCardView: View {
     @ObservedObject var model: KongshanModel
     let onExpand: () -> Void
+    /// 卡片隐藏时为 false：不挂进度线，也就没有视图订阅 engine 的 tick。
+    var isLive = true
+
     var body: some View {
         ZStack {
             // 毛玻璃底
@@ -68,17 +72,7 @@ struct MiniCardView: View {
         // 进度条贴在 clipShape 之后：原写法贴最底边，正好落进 20pt 圆角里被裁掉。
         // 左右各留 20pt、离底 6pt，落在圆角的直边段内；不响应点击，避免挡住展开手势。
         .overlay(alignment: .bottom) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.16))
-                    Capsule().fill(KongshanTheme.amberBright)
-                        .frame(width: geo.size.width * model.progress)
-                }
-            }
-            .frame(height: 2)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 2)
-            .allowsHitTesting(false)
+            if isLive { MiniProgressBar(model: model) }
         }
     }
 
@@ -107,13 +101,48 @@ struct MiniCardView: View {
     }
 }
 
+/// Mini 贴底进度线：引擎照常 10Hz 发，但这里只需 1Hz——整秒变化才重算 body。
+/// 2pt 高的装饰线，每秒挪 1~2pt 肉眼无感；卡片其余部分本就不订阅 engine。
+private struct MiniProgressBar: View {
+    @ObservedObject var model: KongshanModel
+    @State private var shownProgress: Double = 0
+    @State private var lastSecond = -1
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.16))
+                Capsule().fill(KongshanTheme.amberBright)
+                    .frame(width: geo.size.width * shownProgress)
+            }
+        }
+        .frame(height: 2)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 2)
+        .allowsHitTesting(false)
+        .onReceive(model.engine.$position) { _ in
+            let second = Int(model.displayPosition)
+            let next = model.progress
+            if second != lastSecond || abs(next - shownProgress) > 0.05 {
+                lastSecond = second
+                shownProgress = next
+            }
+        }
+    }
+}
+
 /// 承载小卡片的无边悬浮窗：非激活、可拖、始终在其他窗口之上。
 @MainActor
 final class MiniCardWindowController {
     static let size = NSSize(width: 420, height: 78)
     private let panel: NSPanel
+    private let hosting: NSHostingView<MiniCardView>
+    private let model: KongshanModel
+    private let onExpand: () -> Void
 
     init(model: KongshanModel, onExpand: @escaping () -> Void) {
+        self.model = model
+        self.onExpand = onExpand
         let panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: Self.size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -131,13 +160,18 @@ final class MiniCardWindowController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.level = .floating
 
-        let hosting = NSHostingView(rootView: MiniCardView(model: model, onExpand: onExpand))
+        // 初始是隐藏状态：不挂进度线，卡片在后台不跟着 engine tick 刷新。
+        let hosting = NSHostingView(
+            rootView: MiniCardView(model: model, onExpand: onExpand, isLive: false))
+        self.hosting = hosting
         hosting.frame = NSRect(origin: .zero, size: Self.size)
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
     }
 
     func show() {
+        // 显示时才挂上进度线。
+        hosting.rootView = MiniCardView(model: model, onExpand: onExpand, isLive: true)
         if !panel.isVisible {
             if let frame = NSScreen.main?.visibleFrame {
                 panel.setFrameOrigin(NSPoint(
@@ -156,6 +190,10 @@ final class MiniCardWindowController {
         panel.level = value ? .floating : .normal
     }
 
-    func hide() { panel.orderOut(nil) }
+    func hide() {
+        panel.orderOut(nil)
+        // 隐藏后摘掉进度线，卡片不再跟着 tick 刷新。
+        hosting.rootView = MiniCardView(model: model, onExpand: onExpand, isLive: false)
+    }
     var isVisible: Bool { panel.isVisible }
 }

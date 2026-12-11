@@ -42,4 +42,41 @@ public enum TranscodeCache {
         }
         return total
     }
+
+    /// 缓存总大小超过 `capBytes` 时，从最旧的转码文件开始删，削到容量的 3/4，
+    /// 返回删除的文件数。由 TranscodeQueue 在两次转码之间调用——此刻没有正在
+    /// 写的临时文件；`.tmp` 中间产物仍然跳过一道，双保险。
+    @discardableResult
+    public static func trim(root: URL, capBytes: Int64, manager: FileManager = .default) -> Int {
+        let total = directorySize(root)
+        guard total > capBytes else { return 0 }
+        let target = capBytes * 3 / 4
+
+        guard let enumerator = manager.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        var files: [(url: URL, modified: Date, bytes: Int64)] = []
+        for case let url as URL in enumerator {
+            guard url.pathExtension == "m4a",
+                  !url.lastPathComponent.hasSuffix(".tmp.m4a"),
+                  let values = try? url.resourceValues(
+                    forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true else { continue }
+            files.append((url, values.contentModificationDate ?? .distantPast, Int64(values.fileSize ?? 0)))
+        }
+        guard !files.isEmpty else { return 0 }
+
+        files.sort { $0.modified < $1.modified }
+        var removed = 0
+        var size = total
+        for (url, _, bytes) in files where size > target {
+            try? manager.removeItem(at: url)
+            size -= bytes
+            removed += 1
+        }
+        return removed
+    }
 }

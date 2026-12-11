@@ -1,15 +1,16 @@
 import AppKit
+import KongshanCore
 import SwiftUI
 
 /// 从 KongshanCore 缓存目录读封面，后台按需降采样并缓存，失败时留一块柔和的暗色底。
 ///
-/// 与原空山的 ArtworkImage 同一套策略：一张封面只解码一次（全 App 共享 NSCache），
-/// 目标像素按显示尺寸的 2× 计算（Retina），而不是一律按最大尺寸解码。
-/// 少了这三层，上千张封面的唱片架会在打开的瞬间打满磁盘 I/O 和线程池。
+/// 一张封面全 App 只解码一次、只存一份：固定解到 300px、无 alpha（约 270KB），
+/// 缓存键只用封面 URL。小图位置（状态栏 16pt / Mini 卡 62pt）只显示当前曲目，
+/// 与黑胶（196pt）共用同一张缓存图；唱片架 156/190pt 与飞行层也一样。
+/// 少了这层共享 + 上限，上千张封面的唱片架会在打开的瞬间打满磁盘 I/O 和线程池，
+/// 内存一路涨到数百 MB（实测 877MB）。
 struct KongshanCover: View {
-    /// 按「封面 URL + 像素档位」索引；一张封面在不同尺寸下各缓存一份。
-    /// 1547 首曲目全有封面，不限上限会一路涨到数百 MB（实测 877MB）。
-    /// 双保险：张数上限 320 + 总字节上限 160MB，超出由 NSCache 按 LRU 自动驱逐。
+    /// 张数上限 320 + 总字节上限 160MB，超出由 NSCache 按 LRU 自动驱逐。
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 320
@@ -17,36 +18,46 @@ struct KongshanCover: View {
         return cache
     }()
 
+    /// 全 App 统一的解码目标像素。黑胶显示需要 392px，300px 是 1.3 倍放大，
+    /// Retina 上基本无感；换来单张 270KB，287 张专辑能整体放进 160MB 上限。
+    private static let maxPixelSize: CGFloat = 300
+
     let url: URL?
-    /// 最大显示边长（pt）。解码目标 = max(size, 24) × 2。
+    /// 显示边长（pt），只管布局；解码尺寸固定，不进缓存键。
     var size: CGFloat = 48
     var cornerRadius: CGFloat = 6
 
     @State private var image: NSImage?
 
     /// 同步取已解码的缓存图。飞行层用它复用卡片刚加载的那张，避免飞行途中才
-    /// 按新尺寸异步解码——那正是「第一次点没图、第二次点才有」的原因。
-    static func cachedImage(for url: URL?, displayedSize: CGFloat) -> NSImage? {
+    /// 异步解码——那正是「第一次点没图、第二次点才有」的原因。键只有 URL，
+    /// 和卡片加载的必然是同一份。
+    static func cachedImage(for url: URL?) -> NSImage? {
         guard let url else { return nil }
-        let key = "\(url.absoluteString)#\(Int(max(displayedSize, 24) * 2))" as NSString
-        return cache.object(forKey: key)
+        return cache.object(forKey: url.absoluteString as NSString)
     }
 
-    /// 与视图共用同一份 NSCache：状态栏等 AppKit 组件也走这里取图，
-    /// 避免同一张封面在菜单里重复解码一次。
-    static func loadImage(for url: URL?, displayedSize: CGFloat) async -> NSImage? {
+    /// 与视图共用同一份 NSCache：状态栏、Mini 卡、系统媒体中心都走这里取图，
+    /// 一张封面在任何地方都只有一份解码结果。
+    static func loadImage(for url: URL?) async -> NSImage? {
         guard let url else { return nil }
-        let pixelSize = max(displayedSize, 24) * 2
-        let key = "\(url.absoluteString)#\(Int(pixelSize))" as NSString
+        let key = url.absoluteString as NSString
         if let cached = cache.object(forKey: key) { return cached }
-        let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> NSImage? in
-            Self.downsample(url: url, maxPixelSize: pixelSize) ?? NSImage(contentsOf: url)
+        // 传 cost 才能让 totalCostLimit 生效：downsample 产物无 alpha（3 字节/像素），
+        // 兜底原图按实际像素 × 4 记账，特大图会很快被 LRU 挤掉。
+        let decoded: (image: NSImage, cost: Int)? = await Task.detached(priority: .userInitiated) { () -> (NSImage, Int)? in
+            if let image = Self.downsample(url: url) {
+                return (image, Int(image.size.width) * Int(image.size.height) * 3)
+            }
+            guard let image = NSImage(contentsOf: url) else { return nil }
+            let rep = image.representations.first
+            let width = rep?.pixelsWide ?? max(Int(image.size.width), 1)
+            let height = rep?.pixelsHigh ?? max(Int(image.size.height), 1)
+            return (image, width * height * 4)
         }.value
         guard let decoded else { return nil }
-        // 传 cost 才能让 totalCostLimit 生效；按 RGBA 像素字节记账。
-        let cost = Int(pixelSize * pixelSize) * 4
-        cache.setObject(decoded, forKey: key, cost: cost)
-        return decoded
+        cache.setObject(decoded.image, forKey: key, cost: decoded.cost)
+        return decoded.image
     }
 
     var body: some View {
@@ -76,21 +87,34 @@ struct KongshanCover: View {
     }
 
     private func load() async {
-        image = await Self.loadImage(for: url, displayedSize: size)
+        image = await Self.loadImage(for: url)
     }
 
-    /// CGImageSource 直接解到目标尺寸，不先载入全尺寸图再缩放。
-    private nonisolated static func downsample(url: URL, maxPixelSize: CGFloat) -> NSImage? {
+    /// CGImageSource 直接解到统一目标尺寸，不先载入全尺寸图再缩放。解完重画
+    /// 进无 alpha 的 RGB 位图：封面用不到透明通道，每像素 4 字节 → 3 字节。
+    /// 缓冲由 context 持有，makeImage 拷出独立的图，context 随即释放。
+    /// ShouldCache=false：不让 ImageIO 再留一份解码结果——留存由上面那个
+    /// 有界 NSCache 负责，ImageIO 自己的缓存不设限，扫一遍千张封面的唱片架
+    /// 就能顶到它约 128MB 的内部上限（实测 122MB dirty）。
+    private nonisolated static func downsample(url: URL) -> NSImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
         ]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+              let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              thumb.width > 0, thumb.height > 0,
+              let context = CGContext(
+                data: nil, width: thumb.width, height: thumb.height,
+                bitsPerComponent: 8, bytesPerRow: thumb.width * 3,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue)
         else { return nil }
-        return NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
+        context.draw(thumb, in: CGRect(x: 0, y: 0, width: thumb.width, height: thumb.height))
+        guard let rgb = context.makeImage() else { return nil }
+        return NSImage(cgImage: rgb, size: NSSize(width: rgb.width, height: rgb.height))
     }
 }
 
@@ -103,10 +127,9 @@ private struct VinylFrameKey: PreferenceKey {
     }
 }
 
-/// 中心一张缓缓旋转的黑胶唱片：外圈纹路用同心描边，封面随当前曲目变化。
+/// 中心一张黑胶唱片：外圈纹路用同心描边，封面随当前曲目变化。
 struct VinylView: View {
     @ObservedObject var model: KongshanModel
-    @State private var angle: Double = 0
 
     var body: some View {
         ZStack {
@@ -117,7 +140,8 @@ struct VinylView: View {
                     startPoint: .topLeading, endPoint: .bottomTrailing))
                 .shadow(color: .black.opacity(0.6), radius: 50, y: 30)
 
-            // 纹路随唱片一起转
+            // 纹路只静态渲染：同心圆转到任何角度都看不出变化，加旋转动画
+            // 只会让界面每帧重渲染。
             ZStack {
                 ForEach([154.0, 134.0, 110.0], id: \.self) { radius in
                     Circle()
@@ -125,9 +149,8 @@ struct VinylView: View {
                         .frame(width: radius * 2, height: radius * 2)
                 }
             }
-            .rotationEffect(.degrees(angle))
 
-            // 封面不转（唱针下的唱片转，封面是静止的视觉锚）
+            // 封面
             KongshanCover(url: model.currentTrack.flatMap(model.artworkURL(for:)), size: 196, cornerRadius: 6)
                 .frame(width: 196, height: 196)
                 .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
@@ -147,22 +170,28 @@ struct VinylView: View {
                 .overlay(Circle().stroke(Color.white.opacity(0.3), lineWidth: 1))
         }
         .frame(width: 340, height: 340)
-        .onAppear {
-            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            withAnimation(.linear(duration: 18).repeatForever(autoreverses: false)) {
-                angle = 360
-            }
-        }
     }
 }
 
 /// 一条细进度：轨道 + 已播放 + 圆点滑块，可点击/拖动跳转。
 struct KongshanProgress: View {
     @ObservedObject var model: KongshanModel
-    var width: CGFloat = 600
+    var width: CGFloat
+    /// 1Hz 节流后的进度值：body 直接读它。之前只在 onReceive 里写闸门 @State、
+    /// body 却读 model.progress 计算属性，闸门变化没有可靠地反映到画面。
+    @State private var shownProgress: Double = 0
+    @State private var lastSecond = -1
+    /// 拖动时走本地比例，保证 100% 跟手；松手即落到 seek 后的真实进度。
+    @State private var dragRatio: CGFloat?
+
+    init(model: KongshanModel, width: CGFloat = 600) {
+        self.model = model
+        self.width = width
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let progress = model.progress
+            let progress = dragRatio ?? shownProgress
             ZStack(alignment: .leading) {
                 Capsule().fill(KongshanTheme.track).frame(height: 3)
                 Capsule().fill(KongshanTheme.amber).frame(width: geo.size.width * progress, height: 3)
@@ -173,12 +202,31 @@ struct KongshanProgress: View {
                     .offset(x: geo.size.width * progress - 5.5)
             }
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                let ratio = min(max(value.location.x / geo.size.width, 0), 1)
-                model.seek(to: ratio * model.displayDuration)
-            })
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    // 拖动只更新本地比例，不碰引擎：每次 seek 都要停播放节点、
+                    // 重新调度、移动文件读位置，一秒几十次既费主线程又让音频断续。
+                    // 音频照常播放，松手才真正跳一次。
+                    dragRatio = min(max(value.location.x / geo.size.width, 0), 1)
+                }
+                .onEnded { _ in
+                    guard let ratio = dragRatio else { return }
+                    model.seek(to: Double(ratio) * model.displayDuration)
+                    shownProgress = model.progress
+                    dragRatio = nil
+                }
+            )
         }
         .frame(width: width, height: 16)
+        .onReceive(model.engine.$position) { _ in
+            let second = Int(model.displayPosition)
+            let next = model.progress
+            // 正常播放每秒跨一格；seek / 切歌的大跳变立即跟过去。
+            if second != lastSecond || abs(next - shownProgress) > 0.05 {
+                lastSecond = second
+                shownProgress = next
+            }
+        }
     }
 }
 

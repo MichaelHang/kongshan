@@ -127,17 +127,21 @@ public enum EmbeddedLyricsReader {
     // MARK: - APEv2 tag
 
     private static func readAPEv2(at url: URL) -> String? {
-        guard let fileSizeNumber = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber,
-              fileSizeNumber.uint64Value >= 32 else { return nil }
+        // APEv2 footer 在文件尾 32 字节处；部分文件后面还跟一个 128 字节的
+        // ID3v1，此时要往回 160。比这更小的文件直接放弃——UInt64 减法下溢
+        // 会 trap。tagSize 字段损坏时同理，所以上界收紧到 footer 之前的
+        // 实际字节数，而不是只跟整个文件比。
+        guard let fileSizeNumber = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber else { return nil }
         let fileSize = fileSizeNumber.uint64Value
 
-        // APEv2 footer 在文件尾；部分文件后面还跟一个 128 字节的 ID3v1。
-        for footerOffset in [fileSize - 32, fileSize - 32 - 128] {
+        for back in [UInt64(32), UInt64(160)] {
+            guard fileSize >= back else { continue }
+            let footerOffset = fileSize - back
             guard let footer = readBytes(at: url, offset: footerOffset, length: 32), footer.count == 32,
                   footer[0..<8] == Data("APETAGEX".utf8),
                   let tagSize = le32(footer, at: 12),
                   let itemCount = le32(footer, at: 16),
-                  tagSize > 32, tagSize <= fileSize else { continue }
+                  tagSize > 32, UInt64(tagSize) <= footerOffset + 32 else { continue }
 
             let tagStart = footerOffset + 32 - UInt64(tagSize)
             guard let tag = readBytes(at: url, offset: tagStart, length: Int(tagSize)),

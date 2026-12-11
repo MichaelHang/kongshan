@@ -35,6 +35,9 @@ final class KongshanModel: ObservableObject {
     @Published private(set) var tracks: [Track] = []
     @Published private(set) var currentTrack: Track?
     @Published private(set) var isPlaying = false
+    /// 引擎里没有文件时才用得到的位置：会话恢复写入，引擎未加载时拖进度条写入。
+    /// 播放 tick 不回写到这里——那会让所有观察 model 的视图以 10Hz 重算 body，
+    /// 时间 / 进度 / 歌词由视图直接观察 engine 刷新（见 NowPlayingView）。
     @Published private(set) var position: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var queue = PlaybackQueue(trackIDs: [])
@@ -59,7 +62,9 @@ final class KongshanModel: ObservableObject {
     /// 主页黑胶中心的封面在 root 坐标系里的 frame，由 VinylView 持续上报。
     /// 飞行终点在点选瞬间读取它并一次性锁定（见 selectFromShelf）；飞行途中
     /// 黑胶因歌词异步解析而移动，但飞行不跟随，否则整条轨迹会被拉偏。
-    @Published var vinylCoverFrame: CGRect = .zero
+    /// 只在点选时同步读取，没有视图渲染它，所以不发布：黑胶左移的 0.55s 里它
+    /// 每帧都变，一旦发布会让所有观察 model 的视图每帧重算。
+    var vinylCoverFrame: CGRect = .zero
     /// 设置的镜像：Settings 面板绑定这些值，改动由 setXXX 写回 library 并持久化。
     @Published private(set) var miniAlwaysOnTop: Bool = true
     @Published private(set) var appLanguage: String = "system"
@@ -73,9 +78,16 @@ final class KongshanModel: ObservableObject {
     private let lyricsService: LyricsService
     private var lyricsTask: Task<Void, Never>?
     private var lyricsTrackID: UUID?
+    /// 封面取色的后台任务，见 refreshAmbient。
+    private var ambientTask: Task<Void, Never>?
     private var preparingID: UUID?
+    /// 正在（或排队）转码的非原生曲目。切歌时对它调用 cancel，把没人等的
+    /// 转码停掉，把 ffmpeg 让给新歌。
+    private var pendingTranscode: Track?
     private var cancellables = Set<AnyCancellable>()
     private var statusTask: Task<Void, Never>?
+    /// 设置的延迟落盘任务，见 updateSettings。
+    private var settingsSaveTask: Task<Void, Never>?
     private var keyMonitor: Any?
     private var didStart = false
     /// 系统媒体层桥接（控制中心、耳机线控、键盘媒体键）。懒加载以便持有 self。
@@ -120,8 +132,12 @@ final class KongshanModel: ObservableObject {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 
-    /// App 退出时清掉系统媒体信息，避免控制中心残留空山的播放卡片。
-    func shutdown() { mediaSession.deactivate() }
+    /// App 退出时把播放位置落盘，再清掉系统媒体信息，避免控制中心残留空山的播放卡片。
+    func shutdown() {
+        saveSession()
+        flushSettings()
+        mediaSession.deactivate()
+    }
 
     static func production() -> KongshanModel {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -153,17 +169,17 @@ final class KongshanModel: ObservableObject {
             url = transcode.cachedURL(for: track)
         }
         guard let url else {
-            engine.unload()
+            unloadEngine()
             return
         }
-        // load() 内部会把引擎进度归零，且 @Published 的 sink 是异步回写的，
-        // 所以必须在加载前把会话里保存的位置取出来。
+        // 加载前先把会话里保存的位置取出来：load() 会把引擎进度归零，失败
+        // 路径上的 unloadEngine() 还会把 position 清掉。
         let savedPosition = position
         do {
             try engine.load(url: url)
             if savedPosition > 0 { engine.seek(to: savedPosition) }
         } catch {
-            engine.unload()
+            unloadEngine()
         }
     }
 
@@ -307,9 +323,11 @@ final class KongshanModel: ObservableObject {
     }
 
     func trackCount(in folder: URL) -> Int {
-        let prefix = folder.standardizedFileURL.path + "/"
-        return library.index.tracks.filter {
-            $0.url.standardizedFileURL.path.hasPrefix(prefix)
+        // 热路径：设置面板每个文件夹行渲染一次。索引 URL 已在 load() 时
+        // 标准化（normalizeIndexURLs），直接比 path，不再逐首标准化。
+        let prefix = folder.path + "/"
+        return library.index.tracks.lazy.filter {
+            $0.url.path.hasPrefix(prefix)
         }.count
     }
 
@@ -319,14 +337,14 @@ final class KongshanModel: ObservableObject {
         let folder = url.standardizedFileURL
         let prefix = folder.path + "/"
         let removedIDs = Set(library.index.tracks.filter {
-            $0.url.standardizedFileURL.path.hasPrefix(prefix)
+            $0.url.path.hasPrefix(prefix)
         }.map(\.id))
 
         library.removeFolder(folder)
         refreshLibrary()
 
         if let current = currentTrack, removedIDs.contains(current.id) {
-            engine.unload()
+            unloadEngine()
             currentTrack = nil
             activeLyrics = nil
             mediaSession.sync()
@@ -350,14 +368,14 @@ final class KongshanModel: ObservableObject {
     func removeFile(_ url: URL) {
         let file = url.standardizedFileURL
         let removedIDs = Set(library.index.tracks.filter {
-            $0.url.standardizedFileURL == file
+            $0.url.path == file.path
         }.map(\.id))
 
         library.removeFile(file)
         refreshLibrary()
 
         if let current = currentTrack, removedIDs.contains(current.id) {
-            engine.unload()
+            unloadEngine()
             currentTrack = nil
             activeLyrics = nil
             mediaSession.sync()
@@ -383,12 +401,31 @@ final class KongshanModel: ObservableObject {
 
     // MARK: - Settings
 
+    /// 设置只改内存，落盘延后 0.5s 并合并成一次：拖音量时每秒几十次改动不再
+    /// 各写一遍盘（每次写要 JSON 编码、备份轮换、原子替换，单次 0.7~2ms）。
+    /// 退出时由 flushSettings() 立即补写。
+    private func updateSettings(_ change: (inout AppSettings) -> Void) {
+        var settings = library.settings
+        change(&settings)
+        library.settings = settings
+        settingsSaveTask?.cancel()
+        settingsSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.library.saveSettings()
+        }
+    }
+
+    /// 把还没落盘的设置立刻写下去。
+    private func flushSettings() {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
+        library.saveSettings()
+    }
+
     func setMiniAlwaysOnTop(_ value: Bool) {
         guard miniAlwaysOnTop != value else { return }
-        var settings = library.settings
-        settings.miniAlwaysOnTop = value
-        library.settings = settings
-        library.saveSettings()
+        updateSettings { $0.miniAlwaysOnTop = value }
         // 设置的 Binding setter 在 SwiftUI 视图更新期间调用，@Published 赋值要错开这一帧。
         Task { @MainActor [weak self] in
             guard let self, self.miniAlwaysOnTop != value else { return }
@@ -402,10 +439,7 @@ final class KongshanModel: ObservableObject {
     func setAppLanguage(_ language: String) {
         guard ["system", "zh", "en"].contains(language),
               appLanguage != language else { return }
-        var settings = library.settings
-        settings.appLanguage = language
-        library.settings = settings
-        library.saveSettings()
+        updateSettings { $0.appLanguage = language }
         // Picker 的 Binding setter 在视图更新期间调用，@Published 赋值推迟到下一帧。
         Task { @MainActor [weak self] in
             guard let self, self.appLanguage != language else { return }
@@ -456,9 +490,9 @@ final class KongshanModel: ObservableObject {
                 ? CoverFlightSpace.lyricsShift : 0
             let target = vinylCoverFrame.offsetBy(dx: oldShift - newShift, dy: 0)
             let url = artworkURL(for: track)
-            // 卡片此刻可见，其封面必已在缓存（按起点尺寸档位）。取出来交给飞行层
-            // 强持有，飞行全程不再依赖缓存命中。
-            let image = KongshanCover.cachedImage(for: url, displayedSize: from.width)
+            // 卡片此刻可见，其封面必已在缓存（缓存键只有 URL，与卡片加载的
+            // 是同一份）。取出来交给飞行层强持有，飞行全程不再依赖缓存命中。
+            let image = KongshanCover.cachedImage(for: url)
             coverFlight = CoverFlight(from: from, to: target,
                                       coverURL: url, image: image)
         } else {
@@ -538,10 +572,7 @@ final class KongshanModel: ObservableObject {
         let clamped = min(max(value, 0), 1)
         volume = clamped
         engine.setVolume(Float(clamped))
-        var settings = library.settings
-        settings.volume = clamped
-        library.settings = settings
-        library.saveSettings()
+        updateSettings { $0.volume = clamped }
     }
 
     /// 一个按钮循环三态：列表循环 → 单曲循环 → 随机 → 回到列表循环（同原空山）。
@@ -557,6 +588,12 @@ final class KongshanModel: ObservableObject {
 
     private func start(_ track: Track) {
         preparingID = track.id
+        // 上一首非原生曲目的转码已没人等：排队中的直接摘除，正在跑的被抢占
+        // （后台预热立即让路），ffmpeg 马上交给新歌。
+        if let pending = pendingTranscode, pending.id != track.id {
+            transcode.cancel(pending)
+        }
+        pendingTranscode = AudioFormatSupport.isNative(track.url) ? nil : track
         currentTrack = track
         refreshAmbient(for: track)
         resolveLyrics(for: track)
@@ -576,7 +613,7 @@ final class KongshanModel: ObservableObject {
             return
         }
         transcode.updateFFmpeg(ffmpeg)
-        engine.unload()
+        unloadEngine()
         say("正在准备《\(track.title)》…")
         Task { [weak self] in
             guard let self else { return }
@@ -585,6 +622,8 @@ final class KongshanModel: ObservableObject {
                 guard self.preparingID == track.id else { return }
                 self.prepareAndPlay(track, url: url)
             } catch {
+                // 切歌取消的旧转码静默丢弃，不弹「无法准备」。
+                guard self.preparingID == track.id else { return }
                 self.say("无法准备《\(track.title)》")
             }
         }
@@ -599,12 +638,49 @@ final class KongshanModel: ObservableObject {
             return
         }
         engine.play()
+        prewarmUpcoming(after: track)
+    }
+
+    /// 有限预热：把播放队列里接下来的几首非原生曲目排进后台转码，按收听
+    /// 顺序提前准备，到这首播放时大概率已在缓存。最多 3 首，量有界；缓存
+    /// 的磁盘总量由 TranscodeCache.trim 的自动上限兜底。被新点播抢占的
+    /// 预热不重排，之后播到那首时这里会再次排上。
+    private func prewarmUpcoming(after track: Track) {
+        let ids = queue.trackIDs
+        guard let index = ids.firstIndex(of: track.id) else { return }
+        for id in ids.dropFirst(index + 1).prefix(3) {
+            guard let next = tracks.first(where: { $0.id == id }),
+                  !next.isMissing,
+                  !AudioFormatSupport.isNative(next.url),
+                  transcode.cachedURL(for: next) == nil else { continue }
+            transcode.enqueue(next, priority: false)
+        }
+    }
+
+    /// 引擎清空后界面不该再留着旧进度：model.position 一并归零。position 不再
+    /// 跟随播放 tick 回写，所以卸载要显式清。
+    private func unloadEngine() {
+        engine.unload()
+        position = 0
     }
 
     // MARK: - Ambient
 
+    /// 环境光跟随封面主色。解码 + 采样在后台做，回来时核对还是不是当前曲目
+    /// 再发布，旧结果不能盖到新歌上（与歌词解析同一模式）。无封面直接落
+    /// 默认琥珀，不等后台。
     private func refreshAmbient(for track: Track) {
-        ambientColor = KongshanAmbient.color(for: library.artworkURL(for: track))
+        ambientTask?.cancel()
+        guard let url = library.artworkURL(for: track) else {
+            ambientColor = KongshanTheme.glow
+            return
+        }
+        let token = track.id
+        ambientTask = Task { [weak self] in
+            let color = await KongshanAmbient.color(for: url)
+            guard !Task.isCancelled, let self, self.currentTrack?.id == token else { return }
+            self.ambientColor = color
+        }
     }
 
     func artworkURL(for track: Track) -> URL? { library.artworkURL(for: track) }
@@ -631,18 +707,23 @@ final class KongshanModel: ObservableObject {
     // MARK: - Observations
 
     private func observeEngine() {
+        // dropFirst：订阅时的初始值不算状态变化，免得启动时白写一次盘。
         engine.$isPlaying
+            .dropFirst()
             .sink { [weak self] playing in
                 Task { @MainActor [weak self] in
-                    self?.isPlaying = playing
-                    self?.mediaSession.sync()
+                    guard let self else { return }
+                    self.isPlaying = playing
+                    self.mediaSession.sync()
+                    // 停下来时存一次位置：暂停后被强制结束也能从原处续播。
+                    if !playing { self.saveSession() }
                 }
             }
             .store(in: &cancellables)
+        // 进度不回写 model.position（见属性注释），这里只负责推给系统媒体中心。
         engine.$position
-            .sink { [weak self] value in
+            .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.position = value
                     self?.mediaSession.notePosition()
                 }
             }
@@ -722,14 +803,15 @@ final class KongshanModel: ObservableObject {
         }
     }
 
+    /// 保存队列、当前曲目和播放位置。只在起播 / 切歌 / 停止 / 退出时调用，
+    /// 平时的进度 tick 不写盘。
     private func saveSession() {
-        var settings = library.settings
-        settings.lastQueue = queue.trackIDs
-        settings.lastTrackID = currentTrack?.id
-        settings.lastPosition = max(0, displayPosition)
-        settings.playbackMode = queue.mode.rawValue
-        library.settings = settings
-        library.saveSettings()
+        updateSettings {
+            $0.lastQueue = queue.trackIDs
+            $0.lastTrackID = currentTrack?.id
+            $0.lastPosition = max(0, displayPosition)
+            $0.playbackMode = queue.mode.rawValue
+        }
     }
 
     private func say(_ text: String) {
@@ -754,8 +836,8 @@ final class SystemMediaSession {
     /// addTarget 返回的 token 必须保留，deactivate 时要逐个移除。
     private var targets: [(command: MPRemoteCommand, token: Any)] = []
     private var lastPositionPush: Date = .distantPast
-    /// 封面只从磁盘读一次；这些是降采样过的小图，常驻内存代价可忽略。
-    private var artworkCache: [UUID: NSImage?] = [:]
+    /// 封面没在共享缓存里时的后台加载任务，见 scheduleArtworkLoad。
+    private var artworkTask: Task<Void, Never>?
 
     init(model: KongshanModel) { self.model = model }
 
@@ -802,6 +884,7 @@ final class SystemMediaSession {
     }
 
     func deactivate() {
+        artworkTask?.cancel()
         for target in targets { target.command.removeTarget(target.token) }
         targets.removeAll()
         let center = MPNowPlayingInfoCenter.default()
@@ -847,8 +930,14 @@ final class SystemMediaSession {
             MPNowPlayingInfoPropertyElapsedPlaybackTime: NSNumber(value: model.displayPosition),
             MPNowPlayingInfoPropertyPlaybackRate: NSNumber(value: model.isPlaying ? 1.0 : 0.0),
         ]
-        if let artwork = artwork(for: track) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        // 封面走 KongshanCover 的共享缓存：命中就一并推；没命中先推文本信息
+        // 不阻塞，后台解完再补一次（现在拿到的也是降采样图，不再存原图）。
+        if let url = model.artworkURL(for: track) {
+            if let artwork = KongshanCover.cachedImage(for: url) {
+                info[MPMediaItemPropertyArtwork] = Self.artworkItem(artwork)
+            } else {
+                scheduleArtworkLoad(trackID: track.id, url: url)
+            }
         }
 
         let center = MPNowPlayingInfoCenter.default()
@@ -856,10 +945,23 @@ final class SystemMediaSession {
         center.playbackState = model.isPlaying ? .playing : .paused
     }
 
-    private func artwork(for track: Track) -> NSImage? {
-        if let cached = artworkCache[track.id] { return cached }
-        let image = model?.artworkURL(for: track).flatMap { NSImage(contentsOf: $0) }
-        artworkCache[track.id] = image
-        return image
+    /// 后台补封面：解完核对还是不是这首，切了歌就丢弃——切歌的 pushInfo 会
+    /// 带上新封面，旧结果不能盖回去。
+    private func scheduleArtworkLoad(trackID: UUID, url: URL) {
+        artworkTask?.cancel()
+        artworkTask = Task { [weak self] in
+            guard let image = await KongshanCover.loadImage(for: url) else { return }
+            guard let self, !Task.isCancelled else { return }
+            guard self.model?.currentTrack?.id == trackID else { return }
+            var center = MPNowPlayingInfoCenter.default()
+            if var info = center.nowPlayingInfo {
+                info[MPMediaItemPropertyArtwork] = Self.artworkItem(image)
+                center.nowPlayingInfo = info
+            }
+        }
+    }
+
+    private static func artworkItem(_ image: NSImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
     }
 }

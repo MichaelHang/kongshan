@@ -63,34 +63,69 @@ extension Color {
 
 /// 从封面取环境光基色：复用空山的取色思路，结果向暖色收敛以贴合设计稿，
 /// 取不到（无封面/灰图）时退回设计稿默认琥珀。
+///
+/// 解码与采样在后台做（调用方 refreshAmbient 用 Task 发起）：ImageIO 解
+/// 64px 缩略 + CGContext 画进像素缓冲，纯 CoreGraphics 不挑线程。之前用
+/// NSImage 把整张封面解进内存再缩到 24px，切歌时主线程实测 3~25ms。
+/// 结果按封面 URL 缓存：一张专辑一个 URL，同专辑换曲直接命中。
 enum KongshanAmbient {
-    static func color(for coverURL: URL?) -> Color {
-        guard let coverURL, let rgb = dominantRGB(from: coverURL) else { return KongshanTheme.glow }
+    private static let cache: NSCache<NSURL, Box> = {
+        let cache = NSCache<NSURL, Box>()
+        cache.countLimit = 200
+        return cache
+    }()
+
+    /// NSCache 只收类对象，Color 是结构体，包一层。
+    private final class Box {
+        let color: Color
+        init(_ color: Color) { self.color = color }
+    }
+
+    static func color(for coverURL: URL?) async -> Color {
+        guard let coverURL else { return KongshanTheme.glow }
+        if let cached = cache.object(forKey: coverURL as NSURL) { return cached.color }
+        let sampled = await Task.detached(priority: .userInitiated) {
+            Self.sampledRGB(from: coverURL)
+        }.value
+        let color = Self.resolved(sampled: sampled)
+        cache.setObject(Box(color), forKey: coverURL as NSURL)
+        return color
+    }
+
+    /// 采样结果 → 展示色。低饱和的封面不出彩色，保持克制。
+    private static func resolved(sampled: (r: Double, g: Double, b: Double)?) -> Color {
+        guard let rgb = sampled else { return KongshanTheme.glow }
         let (h, s, v) = rgbToHSV(r: rgb.r, g: rgb.g, b: rgb.b)
-        // 低饱和的封面不出彩色，保持克制。
         guard s >= 0.15 else { return KongshanTheme.glow }
         let (r, g, b) = hsvToRGB(h: h, s: min(max(s, 0.35), 0.75), v: min(max(v, 0.55), 0.85))
         return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
     }
 
-    private static func dominantRGB(from url: URL) -> (r: Double, g: Double, b: Double)? {
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        let sample: CGFloat = 24
-        guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(sample), pixelsHigh: Int(sample),
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else { return nil }
-        bitmap.size = NSSize(width: sample, height: sample)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        image.draw(in: NSRect(x: 0, y: 0, width: sample, height: sample),
-                   from: NSRect(x: 0, y: 0, width: image.size.width, height: image.size.height),
-                   operation: .copy, fraction: 1)
-        NSGraphicsContext.restoreGraphicsState()
-        guard let pointer = bitmap.bitmapData else { return nil }
-        let buffer = Array(UnsafeBufferPointer(start: pointer, count: Int(sample) * Int(sample) * 4))
-        return dominantColor(in: buffer, width: Int(sample), height: Int(sample))
+    /// 解 64px 缩略图再取主色。缓冲由 context 自己持有，画完一次性拷出，
+    /// 不把 Swift 数组的指针交给 CGContext 存着。ShouldCache=false：取色
+    /// 结果有自己的 URL 缓存，别让 ImageIO 再留一份解码结果。
+    private static func sampledRGB(from url: URL) -> (r: Double, g: Double, b: Double)? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: 64,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              image.width > 0, image.height > 0,
+              let context = CGContext(
+                data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let raw = context.data else { return nil }
+        let buffer = UnsafeBufferPointer(
+            start: raw.assumingMemoryBound(to: UInt8.self),
+            count: image.width * image.height * 4)
+        return dominantColor(in: Array(buffer), width: image.width, height: image.height)
     }
 
     private static func dominantColor(

@@ -3,10 +3,36 @@ import Foundation
 public struct ScanResult {
     public var tracks: [Track]
     public var unreadable: [URL]
+    /// Paths whose size and modification time matched the caller's `known`
+    /// map: their metadata was not re-read, and the store keeps the existing
+    /// rows verbatim. Always disjoint from `tracks`.
+    public var unchangedPaths: Set<String>
+    /// Embedded artwork captured during the metadata read, keyed by path, so
+    /// the store never re-reads a file just for its cover.
+    public var artworkByPath: [String: Data]
 
-    public init(tracks: [Track] = [], unreadable: [URL] = []) {
+    public init(
+        tracks: [Track] = [],
+        unreadable: [URL] = [],
+        unchangedPaths: Set<String> = [],
+        artworkByPath: [String: Data] = [:]
+    ) {
         self.tracks = tracks
         self.unreadable = unreadable
+        self.unchangedPaths = unchangedPaths
+        self.artworkByPath = artworkByPath
+    }
+}
+
+/// The store's snapshot of an indexed file, for the incremental skip: same
+/// size and modification time → treated as unchanged, metadata not re-read.
+public struct KnownFile: Hashable {
+    public let fileSize: Int64
+    public let modifiedAt: Date
+
+    public init(fileSize: Int64, modifiedAt: Date) {
+        self.fileSize = fileSize
+        self.modifiedAt = modifiedAt
     }
 }
 
@@ -32,75 +58,148 @@ public enum AudioFormatSupport {
 public enum LibraryScanner {
     public static let supportedExtensions = AudioFormatSupport.supportedExtensions
 
+    /// Bump when metadata or cover extraction improves: the next unscoped
+    /// rescan re-reads every file once (the store gates on this), then the
+    /// version is stored and launches go stat-only again.
+    /// v2: stat-first incremental skip introduced.
+    public static let scanVersion = 2
+
+    /// At most this many AVFoundation metadata reads run at once. Unbounded
+    /// task groups pushed RSS past 1 GB and CPU into the hundreds of percent
+    /// on thousand-file imports. The store's cover pass shares this cap.
+    static let maxConcurrentReads = 8
+
+    /// Modification-time slack for the unchanged check. Both stat paths
+    /// (attributesOfItem and URL resource values) read the same field, but a
+    /// sub-second rounding difference would silently disable the skip, so the
+    /// comparison allows two seconds — far tighter than any real edit.
+    private static let modifiedAtSlack: TimeInterval = 2
+
+    /// One enumerated file and its stat snapshot, taken during enumeration.
+    struct ScannedFile {
+        let url: URL
+        let fileSize: Int64
+        let modifiedAt: Date
+    }
+
     public static func scan(
         folders: [URL],
         files: [URL] = [],
+        known: [String: KnownFile] = [:],
         reader: MetadataReading = AVFoundationMetadataReader()
     ) async -> ScanResult {
-        var urls = collectFiles(in: folders)
-        // 单独导入的文件也纳入扫描。校验它仍在磁盘上、是普通文件、格式受支持，
-        // 且与文件夹扫描结果去重（文件可能位于某个已导入文件夹内）。
         let manager = FileManager.default
+
+        // Phase 1: enumerate and stat. Cheap — no file contents are read, and
+        // the stat values ride along with the directory enumeration.
+        var discovered = collectFiles(in: folders)
         for file in files {
             guard supportedExtensions.contains(file.pathExtension.lowercased()) else { continue }
             var isDirectory: ObjCBool = false
             guard manager.fileExists(atPath: file.path, isDirectory: &isDirectory),
                   !isDirectory.boolValue else { continue }
-            urls.append(file.standardizedFileURL)
+            let standardized = file.standardizedFileURL
+            let attributes = try? manager.attributesOfItem(atPath: standardized.path)
+            discovered.append(ScannedFile(
+                url: standardized,
+                fileSize: (attributes?[.size] as? NSNumber)?.int64Value ?? 0,
+                modifiedAt: attributes?[.modificationDate] as? Date ?? .distantPast))
         }
-        urls = Array(Set(urls)).sorted { $0.path < $1.path }
+        var seen = Set<String>()
+        var urls: [ScannedFile] = []
+        for file in discovered {
+            guard seen.insert(file.url.path).inserted else { continue }
+            urls.append(file)
+        }
+        urls.sort { $0.url.path < $1.url.path }
 
-        var byIndex: [Int: AudioMetadata] = [:]
-        await withTaskGroup(of: (Int, AudioMetadata?).self) { group in
-            for (index, url) in urls.enumerated()
-            where AudioFormatSupport.isNative(url) {
-                group.addTask {
-                    (index, await reader.read(url: url))
-                }
+        // Phase 2: decide which native files need a metadata read at all.
+        // Fallback formats are never read here (TrackFactory builds them from
+        // filename + stat), so only native files participate in the skip.
+        var unchangedPaths = Set<String>()
+        var readTargets: [(index: Int, url: URL)] = []
+        for (index, file) in urls.enumerated() {
+            guard AudioFormatSupport.isNative(file.url) else { continue }
+            let path = file.url.path
+            if let entry = known[path],
+               file.fileSize > 0,
+               entry.fileSize == file.fileSize,
+               abs(entry.modifiedAt.timeIntervalSince(file.modifiedAt)) <= modifiedAtSlack {
+                unchangedPaths.insert(path)
+                continue
             }
-            for await (index, metadata) in group {
-                if let metadata { byIndex[index] = metadata }
+            readTargets.append((index, file.url))
+        }
+
+        // Phase 3: read metadata for the survivors, at most maxConcurrentReads
+        // in flight; each completion feeds the next queued file.
+        var byIndex: [Int: AudioMetadata] = [:]
+        var artworkByPath: [String: Data] = [:]
+        await withTaskGroup(of: (Int, AudioMetadata?).self) { group in
+            var pending = readTargets.makeIterator()
+            var inFlight = 0
+            while inFlight < maxConcurrentReads, let target = pending.next() {
+                group.addTask { (target.index, await reader.read(url: target.url)) }
+                inFlight += 1
+            }
+            while let (index, metadata) = await group.next() {
+                if let metadata {
+                    byIndex[index] = metadata
+                    if let artwork = metadata.artworkData {
+                        artworkByPath[urls[index].url.path] = artwork
+                    }
+                }
+                if let target = pending.next() {
+                    group.addTask { (target.index, await reader.read(url: target.url)) }
+                }
             }
         }
 
         var tracks: [Track] = []
         var unreadable: [URL] = []
-        for (index, url) in urls.enumerated() {
-            if AudioFormatSupport.isNative(url) {
+        for (index, file) in urls.enumerated() {
+            // Stat-matched files were not read; the store keeps their rows.
+            if unchangedPaths.contains(file.url.path) { continue }
+            if AudioFormatSupport.isNative(file.url) {
                 if let metadata = byIndex[index] {
-                    tracks.append(TrackFactory.make(url: url, metadata: metadata))
+                    tracks.append(TrackFactory.make(url: file.url, metadata: metadata))
                 } else {
-                    unreadable.append(url)
+                    unreadable.append(file.url)
                 }
             } else {
-                tracks.append(TrackFactory.make(url: url, metadata: nil))
+                tracks.append(TrackFactory.make(url: file.url, metadata: nil))
             }
         }
-        return ScanResult(tracks: tracks, unreadable: unreadable)
+        return ScanResult(
+            tracks: tracks,
+            unreadable: unreadable,
+            unchangedPaths: unchangedPaths,
+            artworkByPath: artworkByPath)
     }
 
-    private static func collectFiles(in folders: [URL]) -> [URL] {
+    private static func collectFiles(in folders: [URL]) -> [ScannedFile] {
         let manager = FileManager.default
-        var urls: [URL] = []
-        var seen = Set<URL>()
+        var files: [ScannedFile] = []
         for folder in folders {
             guard let enumerator = manager.enumerator(
                 at: folder,
-                includingPropertiesForKeys: [.isRegularFileKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
 
             for case let url as URL in enumerator {
                 guard supportedExtensions.contains(url.pathExtension.lowercased()) else { continue }
-                if let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
-                   values.isRegularFile == false {
+                let values = try? url.resourceValues(
+                    forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+                if let values, values.isRegularFile == false {
                     continue
                 }
-                let standardized = url.standardizedFileURL
-                guard seen.insert(standardized).inserted else { continue }
-                urls.append(standardized)
+                files.append(ScannedFile(
+                    url: url.standardizedFileURL,
+                    fileSize: Int64(values?.fileSize ?? 0),
+                    modifiedAt: values?.contentModificationDate ?? .distantPast))
             }
         }
-        return urls
+        return files
     }
 }

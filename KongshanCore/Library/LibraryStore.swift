@@ -99,6 +99,31 @@ public final class LibraryStore {
             (L("设置"), settingsResult.source),
         ])
         normalizeIndexMojibake()
+        normalizeIndexURLs()
+    }
+
+    /// 把索引里所有 URL 统一标准化并落盘（老版本索引可能存过未标准化的
+    /// 路径）。之后热路径（设置面板每行渲染、移除文件夹/单曲的前缀比对）
+    /// 直接用 `url.path` 比较，不再逐次 `standardizedFileURL`——那是对
+    /// 1548 首每行 5ms 级的重复开销。
+    private func normalizeIndexURLs() {
+        var changed = false
+        func fix(_ url: URL) -> URL {
+            let standardized = url.standardizedFileURL
+            if standardized != url { changed = true }
+            return standardized
+        }
+        index.folders = index.folders.map(fix)
+        index.files = index.files.map(fix)
+        for position in index.tracks.indices {
+            index.tracks[position].url = fix(index.tracks[position].url)
+        }
+        for position in index.removedTracks.indices {
+            index.removedTracks[position].url = fix(index.removedTracks[position].url)
+        }
+        if changed {
+            saveIndex()
+        }
     }
 
     /// A rescan keeps unchanged rows verbatim, so an index written before
@@ -181,9 +206,11 @@ public final class LibraryStore {
     }
 
     /// 该文件是否落在某个已导入文件夹内（由文件夹管理，不该单独列出）。
+    /// 热路径：设置面板每次渲染对每个单曲调用，靠 load() 时的
+    /// normalizeIndexURLs() 保证索引已标准化，这里不再逐次标准化。
     public func isCoveredByFolder(_ url: URL) -> Bool {
-        let path = url.standardizedFileURL.path
-        return index.folders.contains { path.hasPrefix($0.standardizedFileURL.path + "/") }
+        let path = url.path
+        return index.folders.contains { path.hasPrefix($0.path + "/") }
     }
 
     /// 单独导入若干文件（拖入单曲 / ⌘O 选文件）。已存在或被文件夹覆盖的
@@ -211,7 +238,9 @@ public final class LibraryStore {
         guard !fresh.isEmpty else { return FileImportReport(added: 0, duplicates: duplicates) }
         index.files.append(contentsOf: fresh)
         saveIndex()
-        let report = await rescan(reader: reader)
+        // 只扫这次新登记的文件：拖入一首单曲不该把整个曲库重扫一遍。其他
+        // 路径的行原样保留，有没有文件消失交给每次启动的全量重扫去发现。
+        let report = await rescan(folders: [], files: fresh, scoped: true, reader: reader)
         return FileImportReport(added: report.added, duplicates: duplicates)
     }
 
@@ -341,7 +370,20 @@ public final class LibraryStore {
             !scoped || prefixes.contains { url.standardizedFileURL.path.hasPrefix($0) }
         }
 
-        let result = await LibraryScanner.scan(folders: folders, files: files, reader: reader)
+        // 增量跳过：大小和修改时间与索引一致的文件只做 stat，不重读元数据。
+        // 扫描版本落后时强制全量重读一次（让元数据 / 封面提取的改进触达已
+        // 入库的文件），扫完把版本写回，之后的启动恢复纯增量。
+        let forceFullRead = !scoped && index.scanVersion != LibraryScanner.scanVersion
+        var known: [String: KnownFile] = [:]
+        if !forceFullRead {
+            for track in index.tracks {
+                known[track.url.standardizedFileURL.path] = KnownFile(
+                    fileSize: track.fileSize, modifiedAt: track.modifiedAt)
+            }
+        }
+
+        let result = await LibraryScanner.scan(folders: folders, files: files, known: known, reader: reader)
+        if forceFullRead { index.scanVersion = LibraryScanner.scanVersion }
         unreadableURLs = scoped
             ? unreadableURLs.filter { !inScope($0) } + result.unreadable
             : result.unreadable
@@ -358,6 +400,18 @@ public final class LibraryStore {
         var newPaths = Set<String>()
         var kept: [Track] = []
         var rebuild: [Track] = []
+
+        // stat 一致的行原样保留。按索引顺序加入，歌曲视图的顺序在多次启动
+        // 之间保持稳定。
+        for track in index.tracks {
+            let path = track.url.standardizedFileURL.path
+            guard result.unchangedPaths.contains(path) else { continue }
+            scannedPaths.insert(path)
+            var keep = track
+            keep.isMissing = false
+            kept.append(keep)
+        }
+
         for scanned in result.tracks {
             let path = scanned.url.standardizedFileURL.path
             scannedPaths.insert(path)
@@ -368,9 +422,8 @@ public final class LibraryStore {
                 continue
             }
             let unchanged = existing.fileSize == scanned.fileSize && existing.modifiedAt == scanned.modifiedAt
-            // A file whose scan produced no cover gets re-read even when
-            // unchanged, so artwork-extraction improvements (e.g. the FLAC
-            // picture parser) reach already-indexed files on the next rescan.
+            // 正常情况下 stat 一致的原生文件已被扫描器跳过，走不到这里；这个
+            // 分支现在只接住回退格式（ape 等，构建本来就便宜，不改它们）。
             if unchanged && existing.artworkFileName != nil {
                 var keep = existing
                 keep.isMissing = false
@@ -426,9 +479,10 @@ public final class LibraryStore {
             rebuild.removeAll { consumedPaths.contains($0.url.standardizedFileURL.path) }
         }
 
-        // `ScanResult` only carries `Track`, which drops embedded artwork, so
-        // new/changed files are read once more for covers. Unchanged files skip.
-        let artwork = await artworkData(for: rebuild, reader: reader)
+        // 封面随扫描的元数据读取一并带回（artworkByPath）；只有扫描结果里
+        // 没有封面的文件才在这里补读——对 AVFoundation 打不开的回退格式这是
+        // 一次立刻返回的空读。stat 一致的文件根本不会走到这里。
+        let artwork = await artworkData(for: rebuild, preloaded: result.artworkByPath, reader: reader)
         let rebuilt = rebuild.map { track -> Track in
             var track = track
             if let data = artwork[track.url.standardizedFileURL.path],
@@ -679,18 +733,32 @@ public final class LibraryStore {
         saveIndex()
     }
 
-    private func artworkData(for tracks: [Track], reader: MetadataReading) async -> [String: Data] {
-        guard !tracks.isEmpty else { return [:] }
-        var result: [String: Data] = [:]
+    /// Cover bytes for `rebuild` rows. Everything the scan already extracted
+    /// arrives in `preloaded`; only the rest is read here, with the same
+    /// bounded concurrency as the scanner (unbounded groups spiked memory on
+    /// thousand-file imports).
+    private func artworkData(
+        for tracks: [Track],
+        preloaded: [String: Data],
+        reader: MetadataReading
+    ) async -> [String: Data] {
+        let pending = tracks.filter { preloaded[$0.url.standardizedFileURL.path] == nil }
+        guard !pending.isEmpty else { return preloaded }
+        var result = preloaded
         await withTaskGroup(of: (String, Data?).self) { group in
-            for track in tracks {
+            var remaining = pending.makeIterator()
+            var inFlight = 0
+            func addNext() {
+                guard let track = remaining.next() else { return }
                 let url = track.url
-                group.addTask {
-                    (url.standardizedFileURL.path, await reader.read(url: url)?.artworkData)
-                }
+                group.addTask { (url.standardizedFileURL.path, await reader.read(url: url)?.artworkData) }
+                inFlight += 1
             }
+            while inFlight < LibraryScanner.maxConcurrentReads { addNext() }
             for await (path, data) in group {
                 if let data { result[path] = data }
+                inFlight -= 1
+                addNext()
             }
         }
         return result

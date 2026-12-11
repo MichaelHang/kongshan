@@ -12,17 +12,24 @@ public struct LibraryIndex: Codable {
     /// and re-adds only on explicit user action. Entries whose file no longer
     /// exists on disk are pruned by every scan.
     public var removedTracks: [Track]
+    /// Version of the scan logic that produced this index. When it falls
+    /// behind `LibraryScanner.scanVersion`, the next full rescan re-reads
+    /// every file once (so metadata / cover improvements reach old rows),
+    /// then the version is bumped and launches go incremental again.
+    public var scanVersion: Int = 0
 
     public init(
         tracks: [Track] = [],
         folders: [URL] = [],
         files: [URL] = [],
-        removedTracks: [Track] = []
+        removedTracks: [Track] = [],
+        scanVersion: Int = 0
     ) {
         self.tracks = tracks
         self.folders = folders
         self.files = files
         self.removedTracks = removedTracks
+        self.scanVersion = scanVersion
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -30,15 +37,18 @@ public struct LibraryIndex: Codable {
         case folders
         case files
         case removedTracks
+        case scanVersion
     }
 
-    /// `files` and `removedTracks` are newer fields; an index written by an
-    /// older version loads with empty lists so its scans behave as before.
+    /// `files`, `removedTracks` and `scanVersion` are newer fields; an index
+    /// written by an older version loads with defaults so its scans behave as
+    /// before (scanVersion 0 forces one full re-read after an upgrade).
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         tracks = try container.decode([Track].self, forKey: .tracks)
         folders = try container.decode([URL].self, forKey: .folders)
         files = try container.decodeIfPresent([URL].self, forKey: .files) ?? []
         removedTracks = try container.decodeIfPresent([Track].self, forKey: .removedTracks) ?? []
+        scanVersion = try container.decodeIfPresent(Int.self, forKey: .scanVersion) ?? 0
     }
 }

@@ -3,6 +3,8 @@ import Foundation
 public enum TranscodeError: Error, Equatable {
     case ffmpegMissing
     case failed(String)
+    /// 被更新的点播抢占或切歌取消，调用方按取消静默处理即可。
+    case cancelled
 }
 
 extension TranscodeError: LocalizedError {
@@ -12,6 +14,8 @@ extension TranscodeError: LocalizedError {
             return L("未找到 FFmpeg")
         case .failed(let message):
             return message
+        case .cancelled:
+            return L("已取消")
         }
     }
 }
@@ -19,6 +23,10 @@ extension TranscodeError: LocalizedError {
 /// Serial background transcoder. One ffmpeg process at a time; a playback
 /// request jumps queued background work, and identical tracks share a job so
 /// a source is never decoded twice.
+///
+/// 正在跑的后台任务可以被点播抢占：新点播到达时立即终止后台 ffmpeg，临时
+/// 文件由收尾路径清理，被抢占的任务不重新排队（预热会按收听顺序再来）。
+/// model 在切歌时也会对上一首调用 cancel(_:)，把没人等的转码停掉。
 public final class TranscodeQueue {
     private final class Job {
         let track: Track
@@ -30,6 +38,10 @@ public final class TranscodeQueue {
         }
     }
 
+    /// 转码缓存的磁盘上限。超过后从最旧的文件开始删，削到容量的 3/4。
+    /// 缓存可再生，自动清理不需要设置界面；上限调这个常量即可。
+    static let cacheByteCap: Int64 = 10 * 1024 * 1024 * 1024
+
     private let cacheRoot: URL
     private let worker = DispatchQueue(label: "com.local.kongshan.transcode", qos: .utility)
     private let lock = NSLock()
@@ -38,6 +50,8 @@ public final class TranscodeQueue {
     private var priorityKeys: [String] = []
     private var backgroundKeys: [String] = []
     private var activeKey: String?
+    /// 正在跑的 ffmpeg 进程，抢占 / 取消时用来终止。锁内读写。
+    private var activeProcess: Process?
 
     public init(cacheRoot: URL, ffmpeg: URL?) {
         self.cacheRoot = cacheRoot
@@ -85,6 +99,9 @@ public final class TranscodeQueue {
                 backgroundKeys.append(key)
             }
         }
+        if priority {
+            preemptBackgroundLocked()
+        }
         lock.unlock()
 
         startNextIfIdle()
@@ -113,9 +130,37 @@ public final class TranscodeQueue {
                 jobs[key] = job
                 priorityKeys.append(key)
             }
+            preemptBackgroundLocked()
             lock.unlock()
 
             startNextIfIdle()
+        }
+    }
+
+    /// 取消一首歌的排队或正在进行的转码（切歌时 model 对上一首调用）。
+    /// waiter 收到 `.cancelled`；正在跑的进程被终止，临时文件由收尾路径清理。
+    public func cancel(_ track: Track) {
+        let key = cacheKey(track)
+        lock.lock()
+        guard let job = jobs[key] else {
+            lock.unlock()
+            return
+        }
+        jobs.removeValue(forKey: key)
+        if job.isPriority {
+            priorityKeys.removeAll { $0 == key }
+        } else {
+            backgroundKeys.removeAll { $0 == key }
+        }
+        if activeKey == key, let process = activeProcess {
+            process.terminate()
+        }
+        let waiters = job.waiters
+        job.waiters = []
+        lock.unlock()
+
+        for waiter in waiters {
+            waiter.resume(throwing: TranscodeError.cancelled)
         }
     }
 
@@ -146,6 +191,15 @@ public final class TranscodeQueue {
         // again would leave a key with no `jobs` entry and wedge the worker.
         guard activeKey != key else { return }
         priorityKeys.append(key)
+    }
+
+    /// 新点播已入队：正在跑的如果是后台预热任务，立即终止给它让路。
+    /// 进程终止是发信号，不阻塞；收尾（删临时文件、取下一个任务）由 run()
+    /// 的失败路径完成。点播中的任务不被点播抢占，切歌走 cancel(_:)。
+    private func preemptBackgroundLocked() {
+        guard let key = activeKey, let job = jobs[key], !job.isPriority,
+              let process = activeProcess else { return }
+        process.terminate()
     }
 
     private func startNextIfIdle() {
@@ -180,11 +234,23 @@ public final class TranscodeQueue {
     }
 
     private func run(key: String, track: Track) {
+        // 任务可能在拿到工作线程前就被 cancel(_:) 摘掉：直接收尾。
+        lock.lock()
+        let stillQueued = jobs[key] != nil
+        lock.unlock()
+        guard stillQueued else {
+            lock.lock()
+            activeKey = nil
+            lock.unlock()
+            startNextIfIdle()
+            return
+        }
+
         let result: Result<URL, Error>
         if let cached = cachedURL(for: track) {
             result = .success(cached)
         } else if let ffmpeg = currentFFmpeg() {
-            result = transcode(track, using: ffmpeg)
+            result = transcode(key, track: track, using: ffmpeg)
         } else {
             result = .failure(TranscodeError.ffmpegMissing)
         }
@@ -193,6 +259,12 @@ public final class TranscodeQueue {
         activeKey = nil
         let job = jobs.removeValue(forKey: key)
         lock.unlock()
+
+        // 缓存刚增长，检查磁盘上限。此刻在两次转码之间，没有正在写的临时
+        // 文件，删最旧的不会碰到进行中的工作。
+        if case .success = result {
+            TranscodeCache.trim(root: cacheRoot, capBytes: Self.cacheByteCap)
+        }
 
         if let job {
             for waiter in job.waiters {
@@ -209,7 +281,7 @@ public final class TranscodeQueue {
 
     // MARK: - Process
 
-    private func transcode(_ track: Track, using ffmpeg: URL) -> Result<URL, Error> {
+    private func transcode(_ key: String, track: Track, using ffmpeg: URL) -> Result<URL, Error> {
         let manager = FileManager.default
         let destination = TranscodeCache.cacheURL(for: track, root: cacheRoot)
         let temporary = destination.appendingPathExtension("tmp.m4a")
@@ -240,8 +312,24 @@ public final class TranscodeQueue {
         } catch {
             return .failure(TranscodeError.failed(Lf("无法启动 FFmpeg：%@", error.localizedDescription)))
         }
+
+        // 进程已起：登记给抢占 / 取消用。若任务在这条窗口期被取消，就地收尾，
+        // 不让孤儿进程把文件写完。
+        lock.lock()
+        guard jobs[key] != nil else {
+            lock.unlock()
+            process.terminate()
+            try? manager.removeItem(at: temporary)
+            return .failure(TranscodeError.cancelled)
+        }
+        activeProcess = process
+        lock.unlock()
+
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        lock.lock()
+        activeProcess = nil
+        lock.unlock()
 
         guard process.terminationStatus == 0,
               manager.fileExists(atPath: temporary.path) else {

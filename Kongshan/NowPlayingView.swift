@@ -1,10 +1,12 @@
 import AppKit
+import KongshanCore
 import SwiftUI
 
 /// 主播放界面 · 1080×660。一整台黑胶唱机：唱片、环境光、曲名、一条进度、
 /// 一组控制。没有侧边栏，没有列表。点唱片或 ⌘K 呼出唱片架。
 struct NowPlayingView: View {
     @ObservedObject var model: KongshanModel
+
     var body: some View {
         ZStack {
             KongshanTheme.background
@@ -68,7 +70,7 @@ struct NowPlayingView: View {
                     .animation(.spring(response: 0.55, dampingFraction: 0.82), value: model.hasLyrics)
 
                     if model.hasLyrics {
-                        LyricsPanel(rows: model.lyricWindow)
+                        LyricsPanel(model: model)
                             .frame(width: 440, height: 424)
                             // 从 4 行扩到 6 行后内容顶部上移 42pt；这里补回 42，
                             // 让当前句仍停在原来的屏幕位置，只往下长两行预告。
@@ -84,9 +86,7 @@ struct NowPlayingView: View {
 
                 VStack(spacing: 0) {
                     HStack {
-                        Text(KongshanTime.string(model.displayPosition))
-                            .font(KongshanTheme.body(11, weight: .medium))
-                            .foregroundColor(KongshanTheme.time)
+                        ElapsedTimeText(model: model)
                         Spacer()
                         Text(KongshanTime.string(model.displayDuration))
                             .font(KongshanTheme.body(11, weight: .medium))
@@ -105,22 +105,6 @@ struct NowPlayingView: View {
                 Spacer(minLength: 0)
             }
             .frame(width: 1080, height: 660)
-
-            // 左下：呼吸的律动点 + 状态
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(KongshanTheme.amber)
-                    .frame(width: 6, height: 6)
-                    .shadow(color: KongshanTheme.amber.opacity(0.6), radius: 6)
-                    .opacity(model.isPlaying ? 1 : 0.35)
-                    .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true),
-                               value: model.isPlaying)
-                Text(statusText)
-                    .font(KongshanTheme.body(11))
-                    .foregroundColor(KongshanTheme.tertiary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-            .padding(.leading, 28).padding(.bottom, 22)
 
             // 右下：导入 + 迷你卡片
             HStack(spacing: 16) {
@@ -164,9 +148,39 @@ struct NowPlayingView: View {
         }
     }
 
+    /// 左侧已播时间：engine 照常 10Hz 发，但只有显示的秒数变了才重算 body。
+    /// body 直接读节流后的 shown——只写闸门、body 另读计算属性是拿不到更新的。
+    private struct ElapsedTimeText: View {
+        @ObservedObject var model: KongshanModel
+        @State private var shown: String
+
+        init(model: KongshanModel) {
+            self.model = model
+            _shown = State(initialValue: KongshanTime.string(model.displayPosition))
+        }
+
+        var body: some View {
+            Text(shown)
+                .font(KongshanTheme.body(11, weight: .medium))
+                .foregroundColor(KongshanTheme.time)
+                .onReceive(model.engine.$position) { _ in
+                    let next = KongshanTime.string(model.displayPosition)
+                    if next != shown { shown = next }
+                }
+        }
+    }
+
     /// 右侧歌词：6 行固定位置，当前句琥珀高亮，越往后越淡。
+    /// engine 照常 10Hz 发，但只有当前句换了才重算 body——一首歌通常几十次，
+    /// 而不是每秒十次。body 直接读节流后的 rows。
     private struct LyricsPanel: View {
-        let rows: [(text: String, style: Int)]
+        @ObservedObject var model: KongshanModel
+        @State private var rows: [(text: String, style: Int)]
+
+        init(model: KongshanModel) {
+            self.model = model
+            _rows = State(initialValue: model.lyricWindow)
+        }
 
         var body: some View {
             VStack(alignment: .center, spacing: 0) {
@@ -179,6 +193,14 @@ struct NowPlayingView: View {
                 }
             }
             .frame(width: 440, height: 252, alignment: .center)
+            .onReceive(model.engine.$position) { _ in
+                // 闭包里读最新的 lyricWindow，不能拿 rows 当比较基准；
+                // 只要这 6 行真的变了就替换 rows，body 才会跟着更新。
+                let next = model.lyricWindow
+                let nextKey = next.map(\.text).joined(separator: "|")
+                let oldKey = rows.map(\.text).joined(separator: "|")
+                if nextKey != oldKey { rows = next }
+            }
         }
 
         private func font(for style: Int) -> Font {
@@ -208,11 +230,6 @@ struct NowPlayingView: View {
         guard let track = model.currentTrack else { return "把音乐放上来吧" }
         let artist = track.artist.isEmpty ? "未知艺人" : track.artist
         return track.album.isEmpty ? artist : "\(artist)   ·   \(track.album)"
-    }
-
-    private var statusText: String {
-        if let status = model.statusMessage { return status }
-        return model.isPlaying ? "沉浸模式 · 正在播放" : "沉浸模式 · 已暂停"
     }
 
     private var topActions: some View {
