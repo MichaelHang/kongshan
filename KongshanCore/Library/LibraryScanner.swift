@@ -139,15 +139,21 @@ public enum LibraryScanner {
         await withTaskGroup(of: (Int, AudioMetadata?).self) { group in
             var pending = readTargets.makeIterator()
             var inFlight = 0
-            func addNext() {
-                guard let target = pending.next() else { return }
+            // Must report whether it actually scheduled work: when `readTargets`
+            // is exhausted (or has fewer than maxConcurrentReads entries) the
+            // priming loop below has to stop. Returning void with inFlight stuck
+            // below the cap spins this while-loop forever at 100% CPU.
+            @discardableResult
+            func addNext() -> Bool {
+                guard let target = pending.next() else { return false }
                 group.addTask {
                     (target.index, await Self.readMetadata(
                         url: target.url, native: target.native, reader: reader, ffprobe: ffprobe))
                 }
                 inFlight += 1
+                return true
             }
-            while inFlight < maxConcurrentReads { addNext() }
+            while inFlight < maxConcurrentReads, addNext() {}
             while let (index, metadata) = await group.next() {
                 if let metadata {
                     byIndex[index] = metadata

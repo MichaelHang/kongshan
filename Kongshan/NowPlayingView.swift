@@ -156,7 +156,7 @@ struct NowPlayingView: View {
             Text(shown)
                 .font(KongshanTheme.body(11, weight: .medium))
                 .foregroundColor(KongshanTheme.time)
-                .onReceive(model.engine.$position) { _ in
+                .onReceive(model.engine.positionSubject) { _ in
                     let next = KongshanTime.string(model.displayPosition)
                     if next != shown { shown = next }
                 }
@@ -186,7 +186,7 @@ struct NowPlayingView: View {
                 }
             }
             .frame(width: 440, height: 252, alignment: .center)
-            .onReceive(model.engine.$position) { _ in
+            .onReceive(model.engine.positionSubject) { _ in
                 // 闭包里读最新的 lyricWindow，不能拿 rows 当比较基准；
                 // 只要这 6 行真的变了就替换 rows，body 才会跟着更新。
                 let next = model.lyricWindow

@@ -105,8 +105,16 @@ struct MiniCardView: View {
 /// 2pt 高的装饰线，每秒挪 1~2pt 肉眼无感；卡片其余部分本就不订阅 engine。
 private struct MiniProgressBar: View {
     @ObservedObject var model: KongshanModel
-    @State private var shownProgress: Double = 0
-    @State private var lastSecond = -1
+    @State private var shownProgress: Double
+    @State private var lastSecond: Int
+
+    init(model: KongshanModel) {
+        self.model = model
+        // 同 KongshanProgress：初始值取当前真实进度，恢复会话时若 seek 早于
+        // 视图创建，onReceive 收不到那次写入。
+        _shownProgress = State(initialValue: model.progress)
+        _lastSecond = State(initialValue: Int(model.displayPosition))
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -120,7 +128,7 @@ private struct MiniProgressBar: View {
         .padding(.horizontal, 20)
         .padding(.bottom, 2)
         .allowsHitTesting(false)
-        .onReceive(model.engine.$position) { _ in
+        .onReceive(model.engine.positionSubject) { _ in
             let second = Int(model.displayPosition)
             let next = model.progress
             if second != lastSecond || abs(next - shownProgress) > 0.05 {

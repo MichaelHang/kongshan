@@ -766,14 +766,10 @@ final class KongshanModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-        // 进度不回写 model.position（见属性注释），这里只负责推给系统媒体中心。
-        engine.$position
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.mediaSession.notePosition()
-                }
-            }
-            .store(in: &cancellables)
+        // 进度不再周期性推给系统媒体中心：系统会按 playbackRate 自己插值
+        // elapsed time，播放/暂停/seek/切歌/时长变化时各自 sync() 一次就够。
+        // （旧写法在这里订阅 engine.$position，每 0.1s 起一个 Task 跳回主线程，
+        //  再用 1 秒闸门节流——播放期间平白多出每秒 10 次 Task 和 1 次跨进程 IPC。）
         engine.$duration
             .sink { [weak self] value in
                 Task { @MainActor [weak self] in
@@ -890,7 +886,6 @@ final class SystemMediaSession {
     private weak var model: KongshanModel?
     /// addTarget 返回的 token 必须保留，deactivate 时要逐个移除。
     private var targets: [(command: MPRemoteCommand, token: Any)] = []
-    private var lastPositionPush: Date = .distantPast
     /// 封面没在共享缓存里时的后台加载任务，见 scheduleArtworkLoad。
     private var artworkTask: Task<Void, Never>?
 
@@ -958,14 +953,8 @@ final class SystemMediaSession {
     // MARK: - 信息同步
 
     /// 切歌、播放状态、进度拖动后立刻同步。
+    /// 系统按 playbackRate 自己插值进度，所以只在状态变化时推，不做周期推送。
     func sync() { pushInfo() }
-
-    /// 播放中进度每秒推一次即可：系统自己按 playbackRate 插值，
-    /// 没必要跟着引擎的 0.1 秒 tick 刷系统字典。
-    func notePosition() {
-        guard Date().timeIntervalSince(lastPositionPush) >= 1 else { return }
-        pushInfo()
-    }
 
     private func pushInfo() {
         guard let model, let track = model.currentTrack, !track.isMissing else {
@@ -974,7 +963,6 @@ final class SystemMediaSession {
             center.playbackState = .stopped
             return
         }
-        lastPositionPush = Date()
 
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,

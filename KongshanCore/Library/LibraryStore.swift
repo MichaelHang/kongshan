@@ -755,13 +755,18 @@ public final class LibraryStore {
         await withTaskGroup(of: (String, Data?).self) { group in
             var remaining = pending.makeIterator()
             var inFlight = 0
-            func addNext() {
-                guard let track = remaining.next() else { return }
+            // Return whether work was actually scheduled. If `pending` runs out
+            // before the in-flight cap is reached, the priming loop must stop —
+            // a void addNext() leaves inFlight below the cap and spins forever.
+            @discardableResult
+            func addNext() -> Bool {
+                guard let track = remaining.next() else { return false }
                 let url = track.url
                 group.addTask { (url.standardizedFileURL.path, await reader.read(url: url)?.artworkData) }
                 inFlight += 1
+                return true
             }
-            while inFlight < LibraryScanner.maxConcurrentReads { addNext() }
+            while inFlight < LibraryScanner.maxConcurrentReads, addNext() {}
             for await (path, data) in group {
                 if let data { result[path] = data }
                 inFlight -= 1

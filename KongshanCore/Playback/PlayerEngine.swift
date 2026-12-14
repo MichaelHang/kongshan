@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 
 /// Plays one file at a time on an `AVAudioEngine`, publishing position and
@@ -7,7 +8,19 @@ import Foundation
 /// All published state is updated on the main queue.
 public final class PlayerEngine: ObservableObject {
     @Published public private(set) var isPlaying = false
-    @Published public private(set) var position: TimeInterval = 0
+    /// Position deliberately avoids `@Published`: that publishes in `willSet`,
+    /// so subscribers reading `position` back inside the callback still see the
+    /// previous value. For a one-shot write with no follow-up tick (restoring a
+    /// session: `load()` zeroes, then `seek()` sets the saved offset) the UI
+    /// would latch the stale 0 forever while playback resumes from the saved
+    /// position. `didSet` publishes after the assignment, so the callback reads
+    /// the new value. Nothing observes this via `objectWillChange` anymore —
+    /// views subscribe through `positionSubject`.
+    public private(set) var position: TimeInterval = 0 {
+        didSet { positionSubject.send(position) }
+    }
+    /// Fires after `position` is assigned, so the value read back is current.
+    public let positionSubject = PassthroughSubject<TimeInterval, Never>()
     @Published public private(set) var duration: TimeInterval = 0
     /// Reason for the most recent load/start/seek failure, for the UI.
     @Published public private(set) var lastError: String?

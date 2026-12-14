@@ -179,14 +179,18 @@ struct KongshanProgress: View {
     var width: CGFloat
     /// 1Hz 节流后的进度值：body 直接读它。之前只在 onReceive 里写闸门 @State、
     /// body 却读 model.progress 计算属性，闸门变化没有可靠地反映到画面。
-    @State private var shownProgress: Double = 0
-    @State private var lastSecond = -1
+    @State private var shownProgress: Double
+    @State private var lastSecond: Int
     /// 拖动时走本地比例，保证 100% 跟手；松手即落到 seek 后的真实进度。
     @State private var dragRatio: CGFloat?
 
     init(model: KongshanModel, width: CGFloat = 600) {
         self.model = model
         self.width = width
+        // 初始值取当前真实进度：恢复会话时 seek 发生在视图创建之前的话，
+        // onReceive 收不到那次写入，停在 0 就再也等不到下一拍来纠正。
+        _shownProgress = State(initialValue: model.progress)
+        _lastSecond = State(initialValue: Int(model.displayPosition))
     }
 
     var body: some View {
@@ -218,7 +222,7 @@ struct KongshanProgress: View {
             )
         }
         .frame(width: width, height: 16)
-        .onReceive(model.engine.$position) { _ in
+        .onReceive(model.engine.positionSubject) { _ in
             let second = Int(model.displayPosition)
             let next = model.progress
             // 正常播放每秒跨一格；seek / 切歌的大跳变立即跟过去。
