@@ -24,7 +24,7 @@ enum ShelfBrowseMode: String, CaseIterable, Identifiable {
     var searchPlaceholder: String {
         switch self {
         case .songs: return "搜索唱片、艺人"
-        case .albums: return "搜索专辑"
+        case .albums: return "搜索专辑或歌曲"
         case .artists: return "搜索歌手"
         }
     }
@@ -236,37 +236,11 @@ struct RecordShelfView: View {
                         .foregroundColor(.white)
                 }
 
-                HStack(spacing: 16) {
-                    // 自绘 segmented：macOS 的 Picker 即使 labelsHidden，
-                    // 仍会给空 label 预留宽度，把控件整体往右推，无法与标题左对齐。
-                    HStack(spacing: 0) {
-                        ForEach(ShelfBrowseMode.allCases) { item in
-                            Button {
-                                model.shelfMode = item
-                                model.shelfGroupID = nil
-                            } label: {
-                                Text(item.label)
-                                    .font(KongshanTheme.body(13, weight: .medium))
-                                    .foregroundColor(mode == item ? .white : KongshanTheme.secondary)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(mode == item ? Color(hex: "#0A84FF") : Color.clear)
-                                    .padding(2)
-                            )
-                        }
-                    }
-                    .frame(width: 240, height: 30)
-                    .background(KongshanTheme.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
-
-                    Text(group?.subtitle ?? mode.hint)
-                        .font(KongshanTheme.body(13))
-                        .foregroundColor(KongshanTheme.secondary)
-                }
+                // 歌曲 / 专辑 / 歌手的切换控件已摘除（唱片架固定按专辑展示），
+                // 控件本体保留在下方 modeSwitcher，以后要恢复多模式插回这里。
+                Text(group?.subtitle ?? mode.hint)
+                    .font(KongshanTheme.body(13))
+                    .foregroundColor(KongshanTheme.secondary)
             }
 
             Spacer()
@@ -305,6 +279,44 @@ struct RecordShelfView: View {
         }
         .padding(.horizontal, 48)
         .padding(.top, 30)
+    }
+
+    /// 歌曲 / 专辑 / 歌手切换控件：当前界面只保留专辑模式（唱片架本义），
+    /// 控件先摘出视图树；以后根据需求恢复多模式时，把它插回 header 标题
+    /// 下方即可，cards(in:) / currentCardID(in:) 的分支都还在。
+    @ViewBuilder
+    private var modeSwitcher: some View {
+        HStack(spacing: 16) {
+            // 自绘 segmented：macOS 的 Picker 即使 labelsHidden，
+            // 仍会给空 label 预留宽度，把控件整体往右推，无法与标题左对齐。
+            HStack(spacing: 0) {
+                ForEach(ShelfBrowseMode.allCases) { item in
+                    Button {
+                        model.shelfMode = item
+                        model.shelfGroupID = nil
+                    } label: {
+                        Text(item.label)
+                            .font(KongshanTheme.body(13, weight: .medium))
+                            .foregroundColor(mode == item ? .white : KongshanTheme.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(mode == item ? Color(hex: "#0A84FF") : Color.clear)
+                            .padding(2)
+                    )
+                }
+            }
+            .frame(width: 240, height: 30)
+            .background(KongshanTheme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+
+            Text(selectedGroup?.subtitle ?? mode.hint)
+                .font(KongshanTheme.body(13))
+                .foregroundColor(KongshanTheme.secondary)
+        }
     }
 
     // MARK: - 列表
@@ -564,9 +576,13 @@ struct RecordShelfView: View {
             let subtitle = isUncategorized
                 ? "\(tracks.count) 首"
                 : "\(artist) · \(tracks.count) 首"
+            // 搜索命中专辑名、副标题（艺人 · 数量），或专辑内任意一首歌 /
+            // 艺人——歌名和专辑都能搜到，点进专辑后曲目列表会按同一关键词
+            // 过滤（cards(in:) 的二级分支）。
             guard query.isEmpty
                     || title.localizedCaseInsensitiveContains(query)
-                    || subtitle.localizedCaseInsensitiveContains(query) else { return nil }
+                    || subtitle.localizedCaseInsensitiveContains(query)
+                    || tracks.contains(where: { matches($0, query) }) else { return nil }
             let ordered = tracks.sorted { ($0.trackNumber ?? Int.max) < ($1.trackNumber ?? Int.max) }
             let cover = ordered.first { $0.artworkFileName != nil } ?? ordered.first
             return ShelfGroup(id: key, title: title, subtitle: subtitle,

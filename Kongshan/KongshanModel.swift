@@ -48,8 +48,9 @@ final class KongshanModel: ObservableObject {
     @Published var shelfQuery = ""
     @Published var showsShelf = false
     /// 唱片架的浏览模式与进入的分组提升到 model：浮层关闭时视图会销毁，
-    /// 状态留在 @State 里会丢失，重开就退回「歌曲」。
-    @Published var shelfMode: ShelfBrowseMode = .songs
+    /// 状态留在 @State 里会丢失。当前固定按专辑展示（唱片架本义），歌曲 /
+    /// 歌手视图的代码保留在 RecordShelfView 备用。
+    @Published var shelfMode: ShelfBrowseMode = .albums
     @Published var shelfGroupID: String?
     /// 首次导入后唱片架要揭示的第一首 id。currentTrack 为 nil 时用它定位，
     /// 用户一旦选歌就改认 currentTrack，见 RecordShelfView.currentCardID。
@@ -307,7 +308,7 @@ final class KongshanModel: ObservableObject {
         // 定位到第一首：借 shelfRevealTrackID 指路，不改 currentTrack（不会误标
         // 「正在播放」）；用户之后选歌即让位给唱片架的正常定位逻辑。
         if wasEmpty && added > 0 {
-            shelfMode = .songs
+            shelfMode = .albums
             shelfGroupID = nil
             shelfQuery = ""
             shelfRevealTrackID = tracks.first?.id.uuidString
