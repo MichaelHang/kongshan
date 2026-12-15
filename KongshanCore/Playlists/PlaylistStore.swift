@@ -18,7 +18,7 @@ public final class PlaylistStore {
 
     @discardableResult
     public func create(name: String) -> Playlist {
-        let playlist = Playlist(name: normalized(name) ?? "新建播放列表")
+        let playlist = Playlist(name: normalized(name) ?? L("新建播放列表"))
         playlists.append(playlist)
         save()
         return playlist

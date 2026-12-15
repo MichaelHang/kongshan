@@ -36,7 +36,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.imagePosition = .imageLeft
         button.font = .systemFont(ofSize: 13)
         button.lineBreakMode = .byTruncatingTail
-        button.toolTip = "空山"
+        button.toolTip = L("空山")
     }
 
     private func observe(_ model: KongshanModel) {
@@ -45,6 +45,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
         model.$isPlaying
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &cancellables)
+        // 语言热切换：按钮标题/tooltip 要重取一次。菜单项在 menuNeedsUpdate 里
+        // 每次重建，天然跟随，不需要额外订阅。
+        model.$appLanguage
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refresh() }
             .store(in: &cancellables)
@@ -58,8 +64,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let button = item.button
 
         // 歌名限宽：中文按两个单位算，英文按一个，总宽不超过 14 个单位。
-        button?.title = Self.trimmedTitle(track?.title ?? "空山", limit: 14)
-        button?.toolTip = track.map { "\($0.title)\($0.artist.isEmpty ? "" : " — \($0.artist)")" } ?? "空山"
+        button?.title = Self.trimmedTitle(track?.title ?? L("空山"), limit: 14)
+        button?.toolTip = track.map { "\($0.title)\($0.artist.isEmpty ? "" : " — \($0.artist)")" } ?? L("空山")
 
         guard let track, let url = model.artworkURL(for: track) else {
             requestedTrackID = nil
@@ -124,38 +130,38 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard let model else { return }
         let hasTrack = model.currentTrack != nil
 
-        let playItem = NSMenuItem(title: model.isPlaying ? "暂停" : "播放",
+        let playItem = NSMenuItem(title: model.isPlaying ? L("暂停") : L("播放"),
                                   action: #selector(togglePlayPause), keyEquivalent: " ")
         playItem.target = self
         playItem.isEnabled = hasTrack
         menu.addItem(playItem)
 
-        let previous = NSMenuItem(title: "上一首", action: #selector(previousTrack), keyEquivalent: "")
+        let previous = NSMenuItem(title: L("上一首"), action: #selector(previousTrack), keyEquivalent: "")
         previous.target = self
         previous.isEnabled = hasTrack
         menu.addItem(previous)
-        let next = NSMenuItem(title: "下一首", action: #selector(nextTrack), keyEquivalent: "")
+        let next = NSMenuItem(title: L("下一首"), action: #selector(nextTrack), keyEquivalent: "")
         next.target = self
         next.isEnabled = hasTrack
         menu.addItem(next)
 
         menu.addItem(.separator())
-        let shelf = NSMenuItem(title: "唱片架", action: #selector(showShelf), keyEquivalent: "")
+        let shelf = NSMenuItem(title: L("唱片架"), action: #selector(showShelf), keyEquivalent: "")
         shelf.target = self
         menu.addItem(shelf)
-        let main = NSMenuItem(title: "回到主窗口", action: #selector(showMainWindow), keyEquivalent: "")
+        let main = NSMenuItem(title: L("回到主窗口"), action: #selector(showMainWindow), keyEquivalent: "")
         main.target = self
         menu.addItem(main)
-        let mini = NSMenuItem(title: "Mini 卡片", action: #selector(showMiniCard), keyEquivalent: "")
+        let mini = NSMenuItem(title: L("Mini 窗口"), action: #selector(showMiniCard), keyEquivalent: "")
         mini.target = self
         menu.addItem(mini)
 
         menu.addItem(.separator())
-        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: L("设置…"), action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         settings.keyEquivalentModifierMask = .command
         menu.addItem(settings)
-        let quitItem = NSMenuItem(title: "退出空山", action: #selector(quit), keyEquivalent: "")
+        let quitItem = NSMenuItem(title: L("退出空山"), action: #selector(quit), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
     }

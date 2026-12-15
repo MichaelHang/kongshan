@@ -40,7 +40,7 @@ struct MiniCardView: View {
                     .onTapGesture(perform: onExpand)
 
                 VStack(alignment: .leading, spacing: 7) {
-                    Text(model.currentTrack?.title ?? "没有唱片")
+                    Text(model.currentTrack?.title ?? L("没有唱片"))
                         .font(KongshanTheme.title(16))
                         .foregroundColor(.white).lineLimit(1)
                     Text(subtitle)
@@ -61,7 +61,7 @@ struct MiniCardView: View {
                     icon: KIcon.symbol(model.isPlaying ? "pause.fill" : "play.fill", size: 16),
                     size: 30, tint: KongshanTheme.cream
                 ) { model.togglePlayPause() }
-                .help(model.isPlaying ? "暂停" : "播放")
+                .help(model.isPlaying ? L("暂停") : L("播放"))
             }
             .padding(.horizontal, 14)
         }
@@ -77,8 +77,8 @@ struct MiniCardView: View {
     }
 
     private var subtitle: String {
-        guard let track = model.currentTrack else { return "选一张唱片" }
-        return track.artist.isEmpty ? "未知艺人" : track.artist
+        guard let track = model.currentTrack else { return L("选一张唱片") }
+        return track.artist.isEmpty ? L("未知艺人") : track.artist
     }
 
     /// 与主页同一个循环三态：列表循环 → 单曲循环 → 随机。
@@ -93,10 +93,10 @@ struct MiniCardView: View {
 
     private var modeHelp: String {
         switch model.queue.mode {
-        case .sequential: return "顺序播放"
-        case .repeatAll: return "列表循环 · 点击切单曲循环"
-        case .repeatOne: return "单曲循环 · 点击切随机播放"
-        case .shuffle: return "随机播放 · 点击切列表循环"
+        case .sequential: return L("顺序播放")
+        case .repeatAll: return L("列表循环 · 点击切单曲循环")
+        case .repeatOne: return L("单曲循环 · 点击切随机播放")
+        case .shuffle: return L("随机播放 · 点击切列表循环")
         }
     }
 }

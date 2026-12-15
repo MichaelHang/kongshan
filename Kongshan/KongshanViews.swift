@@ -368,16 +368,16 @@ struct KongshanTransport: View {
             KongshanIconButton(icon: KIcon.symbol("backward.end", size: 20), size: 34) {
                 model.previous()
             }
-            .help("上一首（⌘←）")
+            .help(L("上一首（⌘←）"))
             KongshanIconButton(
                 icon: KIcon.symbol(model.isPlaying ? "pause.fill" : "play.fill", size: 22),
                 size: 38, tint: KongshanTheme.cream
             ) { model.togglePlayPause() }
-            .help(model.isPlaying ? "暂停（空格）" : "播放（空格）")
+            .help(model.isPlaying ? L("暂停（空格）") : L("播放（空格）"))
             KongshanIconButton(icon: KIcon.symbol("forward.end", size: 20), size: 34) {
                 model.next()
             }
-            .help("下一首（⌘→）")
+            .help(L("下一首（⌘→）"))
             // 一个按钮循环三态，图标随模式变化（同原空山）。
             KongshanIconButton(icon: KIcon.symbol(modeIcon, size: 16), size: 30) {
                 model.toggleMode()
@@ -399,10 +399,10 @@ struct KongshanTransport: View {
 
     private var modeHelp: String {
         switch model.queue.mode {
-        case .sequential: return "顺序播放"
-        case .repeatAll: return "列表循环 · 点击切单曲循环"
-        case .repeatOne: return "单曲循环 · 点击切随机播放"
-        case .shuffle: return "随机播放 · 点击切列表循环"
+        case .sequential: return L("顺序播放")
+        case .repeatAll: return L("列表循环 · 点击切单曲循环")
+        case .repeatOne: return L("单曲循环 · 点击切随机播放")
+        case .shuffle: return L("随机播放 · 点击切列表循环")
         }
     }
 }
@@ -434,7 +434,7 @@ private struct KongshanVolumeButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(isMuted ? "取消静音" : "音量")
+        .help(isMuted ? L("取消静音") : L("音量"))
         .popover(isPresented: $presented, arrowEdge: .bottom) {
             VStack(spacing: 10) {
                 KVerticalVolume(value: Binding(get: { model.volume }, set: { model.setVolume($0) }))
@@ -449,7 +449,7 @@ private struct KongshanVolumeButton: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isMuted ? "取消静音" : "静音")
+                .help(isMuted ? L("取消静音") : L("静音"))
                 Text("\(Int((model.volume * 100).rounded()))%")
                     .font(KongshanTheme.body(11))
                     .monospacedDigit()

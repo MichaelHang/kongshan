@@ -9,23 +9,23 @@ enum ShelfBrowseMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .songs: return "歌曲"
-        case .albums: return "专辑"
-        case .artists: return "歌手"
+        case .songs: return L("歌曲")
+        case .albums: return L("专辑")
+        case .artists: return L("歌手")
         }
     }
     var hint: String {
         switch self {
-        case .songs: return "选一张唱片，让音乐继续"
-        case .albums: return "选一张专辑，进入曲目"
-        case .artists: return "选一位歌手，进入作品"
+        case .songs: return L("选一张唱片，让音乐继续")
+        case .albums: return L("选一张专辑，进入曲目")
+        case .artists: return L("选一位歌手，进入作品")
         }
     }
     var searchPlaceholder: String {
         switch self {
-        case .songs: return "搜索唱片、艺人"
-        case .albums: return "搜索专辑或歌曲"
-        case .artists: return "搜索歌手"
+        case .songs: return L("搜索唱片、艺人")
+        case .albums: return L("搜索专辑或歌曲")
+        case .artists: return L("搜索歌手")
         }
     }
 }
@@ -106,7 +106,7 @@ private struct ShelfCardView: View {
                             }
                         }
                     if card.isCurrent {
-                        Text("正在播放")
+                        Text(L("正在播放"))
                             .font(KongshanTheme.body(11, weight: .medium))
                             .foregroundColor(KongshanTheme.ink)
                             .padding(.horizontal, 10).frame(height: 22)
@@ -229,9 +229,9 @@ struct RecordShelfView: View {
                     .buttonStyle(.plain)
                     .font(KongshanTheme.title(30)).kerning(-0.8)
                     .foregroundColor(.white)
-                    .help("返回唱片架")
+                    .help(L("返回唱片架"))
                 } else {
-                    Text("唱片架")
+                    Text(L("唱片架"))
                         .font(KongshanTheme.title(30)).kerning(-0.8)
                         .foregroundColor(.white)
                 }
@@ -250,7 +250,7 @@ struct RecordShelfView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14))
                         .foregroundColor(.white.opacity(0.6))
-                    TextField(group == nil ? mode.searchPlaceholder : "搜索歌曲", text: $model.shelfQuery)
+                    TextField(group == nil ? mode.searchPlaceholder : L("搜索歌曲"), text: $model.shelfQuery)
                         .textFieldStyle(.plain)
                         .font(KongshanTheme.body(13))
                         .foregroundColor(.white)
@@ -273,7 +273,7 @@ struct RecordShelfView: View {
                         .background(Circle().fill(KongshanTheme.surface))
                 }
                 .buttonStyle(.plain)
-                .help("收起（Esc）")
+                .help(L("收起（Esc）"))
             }
             .padding(.top, 4)
         }
@@ -417,7 +417,7 @@ struct RecordShelfView: View {
                 .font(KongshanTheme.body(14, weight: .medium))
                 .foregroundColor(KongshanTheme.text)
             if model.tracks.isEmpty {
-                Text("把音乐拖进窗口，或按 ⌘O 选择文件夹")
+                Text(L("把音乐拖进窗口，或按 ⌘O 选择文件夹"))
                     .font(KongshanTheme.body(12))
                     .foregroundColor(KongshanTheme.secondary)
             }
@@ -427,12 +427,12 @@ struct RecordShelfView: View {
     }
 
     private func emptyMessage(inGroup: Bool) -> String {
-        if model.tracks.isEmpty { return "唱片架是空的，先导入音乐" }
-        if inGroup { return "没有匹配的歌曲" }
+        if model.tracks.isEmpty { return L("唱片架是空的，先导入音乐") }
+        if inGroup { return L("没有匹配的歌曲") }
         switch mode {
-        case .songs: return "没有匹配的唱片"
-        case .albums: return "没有匹配的专辑"
-        case .artists: return "没有匹配的歌手"
+        case .songs: return L("没有匹配的唱片")
+        case .albums: return L("没有匹配的专辑")
+        case .artists: return L("没有匹配的歌手")
         }
     }
 
@@ -473,7 +473,7 @@ struct RecordShelfView: View {
                 ShelfCard(
                     id: track.id.uuidString,
                     title: track.title,
-                    subtitle: track.artist.isEmpty ? "未知艺人" : track.artist,
+                    subtitle: track.artist.isEmpty ? L("未知艺人") : track.artist,
                     coverURL: model.artworkURL(for: track),
                     isCurrent: track.id == model.currentTrack?.id
                 ) { frame in
@@ -553,8 +553,8 @@ struct RecordShelfView: View {
         }
         guard let top = counts.max(by: {
             $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value
-        }) else { return fallback?.albumArtist ?? "未知艺人" }
-        return top.value * 2 >= tracks.count ? top.key : "群星"
+        }) else { return fallback?.albumArtist ?? L("未知艺人") }
+        return top.value * 2 >= tracks.count ? top.key : L("群星")
     }
 
     private func artistKey(_ track: Track) -> String {
@@ -571,11 +571,11 @@ struct RecordShelfView: View {
         return buckets.compactMap { key, tracks in
             guard let first = tracks.first else { return nil }
             let isUncategorized = key == Self.uncategorizedAlbumID
-            let title = isUncategorized ? "未分类" : first.album
+            let title = isUncategorized ? L("未分类") : first.album
             let artist = albumArtistLabel(for: tracks, fallback: first)
             let subtitle = isUncategorized
-                ? "\(tracks.count) 首"
-                : "\(artist) · \(tracks.count) 首"
+                ? Lf("%d 首", tracks.count)
+                : Lf("%@ · %d 首", artist, tracks.count)
             // 搜索命中专辑名、副标题（艺人 · 数量），或专辑内任意一首歌 /
             // 艺人——歌名和专辑都能搜到，点进专辑后曲目列表会按同一关键词
             // 过滤（cards(in:) 的二级分支）。
@@ -604,11 +604,11 @@ struct RecordShelfView: View {
         return buckets.compactMap { key, tracks in
             guard let first = tracks.first else { return nil }
             let isUncategorized = key == Self.uncategorizedArtistID
-            let title = isUncategorized ? "未分类" : first.artist
+            let title = isUncategorized ? L("未分类") : first.artist
             let albumCount = Set(tracks.map { albumKey($0) }).count
             let subtitle = isUncategorized
-                ? "歌曲 \(tracks.count)"
-                : "专辑 \(albumCount) · 歌曲 \(tracks.count)"
+                ? Lf("歌曲 %d", tracks.count)
+                : Lf("专辑 %d · 歌曲 %d", albumCount, tracks.count)
             guard query.isEmpty
                     || title.localizedCaseInsensitiveContains(query) else { return nil }
             let ordered = tracks.sorted {

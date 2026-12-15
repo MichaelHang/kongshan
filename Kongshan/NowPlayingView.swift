@@ -45,18 +45,18 @@ struct NowPlayingView: View {
                         Button { model.showsShelf = true } label: {
                             VinylView(model: model)
                                 .overlay(alignment: .bottom) {
-                                    Text("点唱片选歌")
+                                    Text(L("点唱片选歌"))
                                         .font(KongshanTheme.body(11))
                                         .foregroundColor(.white.opacity(0.0))
                                 }
                         }
                         .buttonStyle(.plain)
-                        .help("点按呼出唱片架（⌘K）")
+                        .help(L("点按呼出唱片架（⌘K）"))
 
                         Color.clear.frame(height: 18)
 
                         VStack(spacing: 8) {
-                            Text(model.currentTrack?.title ?? "还没有唱片")
+                            Text(model.currentTrack?.title ?? L("还没有唱片"))
                                 .font(KongshanTheme.title(model.hasLyrics ? 34 : 42))
                                 .kerning(-1.2)
                                 .foregroundColor(KongshanTheme.text)
@@ -114,14 +114,14 @@ struct NowPlayingView: View {
                         .foregroundColor(KongshanTheme.tertiary)
                 }
                 .buttonStyle(.plain)
-                .help("导入音乐（⌘O）")
+                .help(L("导入音乐（⌘O）"))
                 Button { model.onShowMiniCard?() } label: {
                     Image(systemName: "pip")
                         .font(.system(size: 14))
                         .foregroundColor(KongshanTheme.tertiary)
                 }
                 .buttonStyle(.plain)
-                .help("收起为悬浮小卡片")
+                .help(L("收起为 Mini 窗口"))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             .padding(.trailing, 28).padding(.bottom, 21)
@@ -220,8 +220,8 @@ struct NowPlayingView: View {
     }
 
     private var subtitle: String {
-        guard let track = model.currentTrack else { return "把音乐放上来吧" }
-        let artist = track.artist.isEmpty ? "未知艺人" : track.artist
+        guard let track = model.currentTrack else { return L("把音乐放上来吧") }
+        let artist = track.artist.isEmpty ? L("未知艺人") : track.artist
         return track.album.isEmpty ? artist : "\(artist)   ·   \(track.album)"
     }
 
@@ -233,14 +233,14 @@ struct NowPlayingView: View {
                     .foregroundColor(.white.opacity(0.75))
             }
             .buttonStyle(.plain)
-            .help("唱片架（⌘K）")
+            .help(L("唱片架（⌘K）"))
             Button { model.onShowMiniCard?() } label: {
                 Image(systemName: "pip")
                     .font(.system(size: 15))
                     .foregroundColor(.white.opacity(0.75))
             }
             .buttonStyle(.plain)
-            .help("收起为悬浮小卡片")
+            .help(L("收起为 Mini 窗口"))
         }
     }
 
@@ -249,10 +249,10 @@ struct NowPlayingView: View {
             Image(systemName: "opticaldisc")
                 .font(.system(size: 46, weight: .light))
                 .foregroundColor(KongshanTheme.amber.opacity(0.45))
-            Text("把音乐放上来吧")
+            Text(L("把音乐放上来吧"))
                 .font(KongshanTheme.title(20))
                 .foregroundColor(.white.opacity(0.75))
-            Text("拖入文件或文件夹，或按 ⌘O")
+            Text(L("拖入文件或文件夹，或按 ⌘O"))
                 .font(KongshanTheme.body(12))
                 .foregroundColor(KongshanTheme.tertiary)
                 .offset(y: 12)

@@ -104,6 +104,8 @@ final class KongshanModel: ObservableObject {
     var onShowMiniCard: (() -> Void)?
     /// Mini 置顶开关变化时通知窗口控制器更新 NSPanel.level。
     var onMiniAlwaysOnTopChanged: ((Bool) -> Void)?
+    /// 语言热切换后通知 App 重装菜单栏——AppKit 菜单标题不会自己跟着变。
+    var onLanguageChanged: (() -> Void)?
 
     init(directory: URL) {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -126,6 +128,8 @@ final class KongshanModel: ObservableObject {
         volume = library.settings.volume
         miniAlwaysOnTop = library.settings.miniAlwaysOnTop
         appLanguage = library.settings.appLanguage
+        // 必须在任何视图读 L() 之前定好表，否则首帧会先显示中文再跳成英文。
+        Localization.apply(AppLanguage(rawValue: library.settings.appLanguage) ?? .system)
         folders = library.index.folders
         files = library.index.files
         engine.setVolume(Float(volume))
@@ -246,8 +250,8 @@ final class KongshanModel: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
-        panel.prompt = "导入"
-        panel.message = "选择音乐文件或包含音乐的文件夹"
+        panel.prompt = L("导入")
+        panel.message = L("选择音乐文件或包含音乐的文件夹")
         panel.begin { [weak self] response in
             guard response == .OK else { return }
             Task { @MainActor [weak self] in
@@ -302,9 +306,9 @@ final class KongshanModel: ObservableObject {
         refreshLibrary()
 
         var parts: [String] = []
-        if added > 0 { parts.append("已放入 \(added) 首") }
-        if duplicates > 0 { parts.append("\(duplicates) 首已存在") }
-        say(parts.isEmpty ? "没有发现新的音乐" : parts.joined(separator: "，"))
+        if added > 0 { parts.append(Lf("已放入 %d 首", added)) }
+        if duplicates > 0 { parts.append(Lf("%d 首已存在", duplicates)) }
+        say(parts.isEmpty ? L("没有发现新的音乐") : parts.joined(separator: L("，")))
 
         // 首次导入（曲库从空到有）自动展开唱片架，让用户亲眼看到刚放进去的
         // 唱片——否则主页几乎无变化，只有一行一闪而过的状态文字，难以确认成功。
@@ -330,7 +334,7 @@ final class KongshanModel: ObservableObject {
         defer { isScanning = false }
         let report = await library.rescan()
         refreshLibrary()
-        if report.added > 0 { say("已放入 \(report.added) 首") }
+        if report.added > 0 { say(Lf("已放入 %d 首", report.added)) }
         drainPendingImport()
     }
 
@@ -389,7 +393,7 @@ final class KongshanModel: ObservableObject {
             queue.replace(with: remaining, startAt: cursor)
             saveSession()
         }
-        say("已移除文件夹及其中的 \(removedIDs.count) 首")
+        say(Lf("已移除文件夹及其中的 %d 首", removedIDs.count))
     }
 
     /// 设置面板「文件管理」里列出的单曲：只显示没被任何导入文件夹覆盖的，
@@ -432,7 +436,7 @@ final class KongshanModel: ObservableObject {
             queue.replace(with: remaining, startAt: cursor)
             saveSession()
         }
-        say("已移除单曲")
+        say(L("已移除单曲"))
     }
 
     private func refreshLibrary() {
@@ -481,28 +485,37 @@ final class KongshanModel: ObservableObject {
         }
     }
 
-    /// 语言写入 UserDefaults 的 `AppleLanguages`（LaunchServices 读这里），
-    /// 当前进程不热切换，重启后生效。
+    /// 切换界面语言，**立即生效**：`Localization.apply` 换掉 `L()` 读的表，
+    /// `appLanguage` 变化让所有观察 model 的视图重算 body。
+    ///
+    /// 仍然写 `AppleLanguages`：系统级 UI（NSOpenPanel、alert 按钮）读它，
+    /// 当前进程不会跟着变，但下次启动时能对齐。
     func setAppLanguage(_ language: String) {
-        guard ["system", "zh", "en"].contains(language),
+        guard let choice = AppLanguage(rawValue: language),
               appLanguage != language else { return }
         updateSettings { $0.appLanguage = language }
         // Picker 的 Binding setter 在视图更新期间调用，@Published 赋值推迟到下一帧。
         Task { @MainActor [weak self] in
             guard let self, self.appLanguage != language else { return }
+            Localization.apply(choice)
             self.appLanguage = language
-            switch language {
-            case "zh": UserDefaults.standard.set(["zh-Hans"], forKey: "AppleLanguages")
-            case "en": UserDefaults.standard.set(["en"], forKey: "AppleLanguages")
-            default:   UserDefaults.standard.removeObject(forKey: "AppleLanguages")
-            }
+            self.applySystemLanguage(choice)
+            self.onLanguageChanged?()
+        }
+    }
+
+    private func applySystemLanguage(_ choice: AppLanguage) {
+        switch choice {
+        case .zh: UserDefaults.standard.set(["zh-Hans"], forKey: "AppleLanguages")
+        case .en: UserDefaults.standard.set(["en"], forKey: "AppleLanguages")
+        case .system: UserDefaults.standard.removeObject(forKey: "AppleLanguages")
         }
     }
 
     // MARK: - Playback
 
     func play(track: Track) {
-        guard !track.isMissing else { say("《\(track.title)》文件缺失"); return }
+        guard !track.isMissing else { say(Lf("《%@》文件缺失", track.title)); return }
         if currentTrack?.id == track.id {
             togglePlayPause()
             return
@@ -656,12 +669,12 @@ final class KongshanModel: ObservableObject {
             return
         }
         guard let ffmpeg = FFmpegLocator.find(customPath: library.settings.ffmpegPath) else {
-            say("需要 FFmpeg 才能播放《\(track.title)》")
+            say(Lf("需要 FFmpeg 才能播放《%@》", track.title))
             return
         }
         transcode.updateFFmpeg(ffmpeg)
         unloadEngine()
-        say("正在准备《\(track.title)》…")
+        say(Lf("正在准备《%@》…", track.title))
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -671,7 +684,7 @@ final class KongshanModel: ObservableObject {
             } catch {
                 // 切歌取消的旧转码静默丢弃，不弹「无法准备」。
                 guard self.preparingID == track.id else { return }
-                self.say("无法准备《\(track.title)》")
+                self.say(Lf("无法准备《%@》", track.title))
             }
         }
     }
@@ -684,7 +697,7 @@ final class KongshanModel: ObservableObject {
             // load 可能在停掉旧播放之前就抛出：失败时统一卸载，否则界面显示
             // 新歌、声音还是上一首，播放/暂停键操作的都是旧歌。
             unloadEngine()
-            say("无法播放《\(track.title)》")
+            say(Lf("无法播放《%@》", track.title))
             return
         }
         engine.play()
@@ -993,7 +1006,7 @@ final class SystemMediaSession {
 
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.artist.isEmpty ? "未知艺人" : track.artist,
+            MPMediaItemPropertyArtist: track.artist.isEmpty ? L("未知艺人") : track.artist,
             MPMediaItemPropertyAlbumTitle: track.album,
             MPMediaItemPropertyMediaType: NSNumber(value: MPMediaType.anyAudio.rawValue),
             MPMediaItemPropertyPlaybackDuration: NSNumber(value: model.displayDuration),

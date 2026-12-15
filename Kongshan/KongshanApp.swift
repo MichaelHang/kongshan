@@ -7,7 +7,7 @@ struct KongshanApp: App {
     @NSApplicationDelegateAdaptor(KongshanDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup("空山") {
+        WindowGroup(L("空山")) {
             KongshanRootView(model: delegate.model)
                 .frame(width: 1080, height: 660)
         }
@@ -20,16 +20,16 @@ struct KongshanApp: App {
             // 播放器没有帮助文档，也没有可撤销的编辑操作，去掉这两个菜单的内容。
             CommandGroup(replacing: .help) {}
             CommandGroup(replacing: .undoRedo) {}
-            CommandMenu("播放") {
-                Button("播放 / 暂停") { delegate.model.togglePlayPause() }
+            CommandMenu(L("播放")) {
+                Button(L("播放 / 暂停")) { delegate.model.togglePlayPause() }
                     .keyboardShortcut(" ", modifiers: [])
-                Button("上一首") { delegate.model.previous() }
+                Button(L("上一首")) { delegate.model.previous() }
                     .keyboardShortcut(.leftArrow, modifiers: .command)
-                Button("下一首") { delegate.model.next() }
+                Button(L("下一首")) { delegate.model.next() }
                     .keyboardShortcut(.rightArrow, modifiers: .command)
-                Button("唱片架") { delegate.model.showsShelf = true }
+                Button(L("唱片架")) { delegate.model.showsShelf = true }
                     .keyboardShortcut("k", modifiers: .command)
-                Button("导入音乐…") { delegate.model.promptImport() }
+                Button(L("导入音乐…")) { delegate.model.promptImport() }
                     .keyboardShortcut("o", modifiers: .command)
             }
         }
@@ -55,6 +55,8 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
         model.onShowMainWindow = { [weak self] in self?.showMainWindow() }
         model.onShowMiniCard = { [weak self] in self?.showMiniCard() }
         model.onMiniAlwaysOnTopChanged = { [weak self] in self?.miniPanel?.setAlwaysOnTop($0) }
+        // 菜单栏标题在启动时定死，语言热切换后要重装一遍。
+        model.onLanguageChanged = { [weak self] in self?.configureMenus() }
         miniPanel = MiniCardWindowController(model: model) { [weak self] in
             self?.showMainWindow()
         }
@@ -77,6 +79,10 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
 
     /// 系统默认菜单里很多项对本地播放器没有意义（显示、帮助、查找、拼写检查等）。
     /// SwiftUI 只能按 CommandGroupPlacement 增删，整菜单删除要在 AppKit 层处理。
+    ///
+    /// AppKit 的系统菜单标题在启动时按 `AppleLanguages` 定死，热切换语言不会跟着变，
+    /// 所以这里做**双向**改名：中文模式把英文系统标题改成中文，英文模式反过来。
+    /// 空山自己的「播放」菜单同理——Scene body 不会因语言变化重新求值。
     private func configureMenus() {
         guard let mainMenu = NSApp.mainMenu else { return }
 
@@ -101,18 +107,35 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // 兜底：若某些菜单项仍是英文（AppKit 默认菜单没走本地化），就地改成中文。
-        let zhTitles: [String: String] = [
-            "File": "文件", "Edit": "编辑", "Window": "窗口",
-            "Open…": "打开…", "Close": "关闭", "Minimize": "最小化", "Zoom": "缩放",
-            "Bring All to Front": "全部置于前台",
-            "Cut": "剪切", "Copy": "拷贝", "Paste": "粘贴", "Select All": "全选",
-            "Undo": "撤销", "Redo": "重做",
-            "Hide": "隐藏", "Quit": "退出"
+        // (英文标题, 中文标题)。按当前语言决定往哪个方向改。
+        let titlePairs: [(en: String, zh: String)] = [
+            // 系统菜单
+            ("File", "文件"), ("Edit", "编辑"), ("Window", "窗口"),
+            ("Open…", "打开…"), ("Close", "关闭"), ("Minimize", "最小化"), ("Zoom", "缩放"),
+            ("Bring All to Front", "全部置于前台"),
+            ("Cut", "剪切"), ("Copy", "拷贝"), ("Paste", "粘贴"), ("Select All", "全选"),
+            ("Undo", "撤销"), ("Redo", "重做"),
+            ("Hide", "隐藏"), ("Hide Others", "隐藏其他"), ("Show All", "显示全部"),
+            ("Quit", "退出"),
+            ("About Kongshan", "关于空山"), ("Settings…", "设置…"),
+            ("Minimize All", "最小化全部"), ("Close All", "关闭全部"),
+            // 空山自己的播放菜单
+            ("Playback", "播放"), ("Play / Pause", "播放 / 暂停"),
+            ("Previous Track", "上一首"), ("Next Track", "下一首"),
+            ("Record Shelf", "唱片架"), ("Import Music…", "导入音乐…")
         ]
+        let toChinese = Localization.language.rendersChinese
+        var renames: [String: String] = [:]
+        for pair in titlePairs {
+            if toChinese {
+                renames[pair.en] = pair.zh
+            } else {
+                renames[pair.zh] = pair.en
+            }
+        }
         func localize(_ menu: NSMenu) {
             for item in menu.items {
-                if let title = zhTitles[item.title] { item.title = title }
+                if let title = renames[item.title] { item.title = title }
                 if let submenu = item.submenu { localize(submenu) }
             }
         }
