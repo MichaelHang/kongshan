@@ -54,9 +54,29 @@ struct KongshanCover: View {
             if storage.count >= 8192 { storage.removeAll(keepingCapacity: true) }
             storage[url.absoluteString] = key
         }
+
+        /// 目前已知的所有指纹（去重）。清缓存时按它逐个删——NSCache 只能按 key
+        /// 单删，没有遍历接口。
+        func allKeys() -> [String] {
+            lock.lock(); defer { lock.unlock() }
+            return Array(Set(storage.values.map { $0 as String }))
+        }
     }
 
     private static let urlKeys = URLKeyMap()
+
+    /// 清掉缓存里除 keep 之外的所有封面。唱片架关闭后调用：滚动时填满的封面回到
+    /// 播放界面就没人用了，只留当前曲目那一张（黑胶 / Mini / 状态栏 / 系统媒体
+    /// 中心都只显示当前曲目）。
+    ///
+    /// 只删图、不清 urlKeys 映射：留着指纹，下次开唱片架时快路径不用再读磁盘算
+    /// 哈希，只是缓存未命中要重新解码一次。
+    static func purge(keeping keep: [URL?]) {
+        let kept = Set(keep.compactMap { $0 }.compactMap { urlKeys.key(for: $0) as String? })
+        for key in urlKeys.allKeys() where !kept.contains(key) {
+            cache.removeObject(forKey: key as NSString)
+        }
+    }
 
     /// 同步取已解码的缓存图。飞行层用它复用卡片刚加载的那张，避免飞行途中才
     /// 异步解码——那正是「第一次点没图、第二次点才有」的原因。卡片加载时已经把

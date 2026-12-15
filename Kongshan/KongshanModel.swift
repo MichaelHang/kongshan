@@ -86,6 +86,8 @@ final class KongshanModel: ObservableObject {
     /// 转码停掉，把 ffmpeg 让给新歌。
     private var pendingTranscode: Track?
     private var cancellables = Set<AnyCancellable>()
+    /// 唱片架收起后延迟清理封面缓存的任务；重新打开唱片架时取消，见 observeShelf。
+    private var coverPurgeTask: Task<Void, Never>?
     /// 扫描期间的导入先排队，扫完自动接续（否则启动重扫的窗口里拖入/⌘O
     /// 完全没反应，像坏了）。
     private var pendingImportURLs: [URL] = []
@@ -128,6 +130,7 @@ final class KongshanModel: ObservableObject {
         files = library.index.files
         engine.setVolume(Float(volume))
         observeEngine()
+        observeShelf()
         installKeyMonitor()
         mediaSession.activate()
     }
@@ -782,6 +785,29 @@ final class KongshanModel: ObservableObject {
         engine.onFinish = { [weak self] in
             Task { @MainActor [weak self] in self?.next() }
         }
+    }
+
+    /// 唱片架收起后把封面缓存清到只剩当前曲目那一张：滚动时填满的几十张封面回到
+    /// 播放界面就没人用了，留着只是白占内存（实测稳态能再降 30MB 左右）。
+    ///
+    /// 延迟 1.6s 再清：唱片架淡出 0.22s、封面飞行 1.2s，期间卡片和飞行层都可能
+    /// 还在取图；清早了那几张会被重新解码又塞回缓存，等于白清。期间若又打开了
+    /// 唱片架就取消这次清理。
+    private func observeShelf() {
+        $showsShelf
+            .dropFirst()
+            .sink { [weak self] shown in
+                guard let self else { return }
+                self.coverPurgeTask?.cancel()
+                guard !shown else { return }
+                self.coverPurgeTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                    guard let self, !Task.isCancelled, !self.showsShelf else { return }
+                    let keep = self.currentTrack.flatMap { self.artworkURL(for: $0) }
+                    KongshanCover.purge(keeping: [keep])
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func installKeyMonitor() {
