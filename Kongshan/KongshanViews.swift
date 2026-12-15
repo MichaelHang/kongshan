@@ -1,26 +1,119 @@
 import AppKit
+import CryptoKit
 import KongshanCore
 import SwiftUI
 
 /// 从 KongshanCore 缓存目录读封面，后台按需降采样并缓存，失败时留一块柔和的暗色底。
 ///
-/// 一张封面全 App 只解码一次、只存一份：固定解到 300px、无 alpha（约 270KB），
-/// 缓存键只用封面 URL。小图位置（状态栏 16pt / Mini 卡 62pt）只显示当前曲目，
-/// 与黑胶（196pt）共用同一张缓存图；唱片架 156/190pt 与飞行层也一样。
+/// 一张封面全 App 只解码一次、只存一份：固定解到 300px、无 alpha（约 264KB）。
+/// 小图位置（状态栏 16pt / Mini 卡 62pt）只显示当前曲目，与黑胶（196pt）共用
+/// 同一张缓存图；唱片架 156/190pt 与飞行层也一样。
 /// 少了这层共享 + 上限，上千张封面的唱片架会在打开的瞬间打满磁盘 I/O 和线程池，
 /// 内存一路涨到数百 MB（实测 877MB）。
 struct KongshanCover: View {
-    /// 张数上限 320 + 总字节上限 160MB，超出由 NSCache 按 LRU 自动驱逐。
+    /// 张数上限 120 + 总字节上限 48MB，超出由 NSCache 按 LRU 自动驱逐。
+    /// 缓存键是封面**内容的指纹**而不是文件 URL：封面按 track.id 落盘，同一张
+    /// 专辑的十几首歌就是十几个文件、十几个 URL，内容却逐字节相同。按 URL 建键
+    /// 会让同一张图解码十几次、存十几份——实测 1598 个封面文件只有 311 张不同
+    /// 的图，单张最多重复 56 次。上限被重复图占满，滚动唱片架时反复解码几 MB 的
+    /// 大 JPEG，内存峰值冲到 327MB。改用内容指纹后同一张图全 App 只存一份。
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 320
-        cache.totalCostLimit = 160 * 1024 * 1024
+        cache.countLimit = 120
+        cache.totalCostLimit = 48 * 1024 * 1024
         return cache
     }()
 
     /// 全 App 统一的解码目标像素。黑胶显示需要 392px，300px 是 1.3 倍放大，
-    /// Retina 上基本无感；换来单张 270KB，287 张专辑能整体放进 160MB 上限。
+    /// Retina 上基本无感；换来单张 264KB，120 张不同封面约 32MB。
     private static let maxPixelSize: CGFloat = 300
+
+    /// 指纹采样字节数：文件头尾各取这么多，足够区分不同封面，又不必读整个文件
+    /// （covers 目录里单张最大 6MB，整读会让滚动唱片架的磁盘 I/O 明显变差）。
+    private static let fingerprintBytes = 4096
+
+    /// URL → 内容指纹。`cachedImage(for:)` 是同步接口（飞行起点、状态栏、系统
+    /// 媒体中心都要立刻拿图），不能在里面读文件算指纹，所以指纹由 `loadImage`
+    /// 的后台任务算好后存进来，同步查询只查这张表、不碰磁盘。
+    ///
+    /// 用字典 + 锁而不是 NSCache：条目只有路径和哈希两段字符串，几千条也才几百
+    /// KB，但 NSCache 会在内存压力下任意驱逐，一旦把当前曲目的映射挤掉，同步取图
+    /// 就误判成「没缓存」——飞行封面会退回「第一次点没图、第二次点才有」。
+    private final class URLKeyMap {
+        private let lock = NSLock()
+        private var storage: [String: NSString] = [:]
+
+        func key(for url: URL) -> NSString? {
+            lock.lock(); defer { lock.unlock() }
+            return storage[url.absoluteString]
+        }
+
+        func set(_ key: NSString, for url: URL) {
+            lock.lock(); defer { lock.unlock() }
+            // 曲库再大也不会超过这个量级；真到了就整体清一次，比 LRU 简单可靠。
+            if storage.count >= 8192 { storage.removeAll(keepingCapacity: true) }
+            storage[url.absoluteString] = key
+        }
+    }
+
+    private static let urlKeys = URLKeyMap()
+
+    /// 同步取已解码的缓存图。飞行层用它复用卡片刚加载的那张，避免飞行途中才
+    /// 异步解码——那正是「第一次点没图、第二次点才有」的原因。卡片加载时已经把
+    /// 这个 URL 的指纹存进 urlKeys，所以这里查得到、且必然是同一份图。
+    static func cachedImage(for url: URL?) -> NSImage? {
+        guard let url, let key = urlKeys.key(for: url) else { return nil }
+        return cache.object(forKey: key)
+    }
+
+    /// 内容指纹：文件大小 + 头尾各 4KB 的 SHA256。
+    /// 同一张专辑的不同曲目落盘成不同文件但内容相同，指纹必然一致；两张不同的
+    /// 封面恰好大小相同且头尾 4KB 都一样，现实中不会发生。
+    /// 读不到文件（或空文件）时返回 nil，调用方退回按 URL 建键，不会误命中。
+    private nonisolated static func fingerprint(for url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > 0 else { return nil }
+        var hasher = SHA256()
+        hasher.update(data: Data("\(size)".utf8))
+        try? handle.seek(toOffset: 0)
+        if let head = try? handle.read(upToCount: fingerprintBytes) { hasher.update(data: head) }
+        if size > UInt64(fingerprintBytes) {
+            try? handle.seek(toOffset: size - UInt64(fingerprintBytes))
+            if let tail = try? handle.read(upToCount: fingerprintBytes) { hasher.update(data: tail) }
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return "c:\(size):\(digest)"
+    }
+
+    /// 与视图共用同一份 NSCache：状态栏、Mini 卡、系统媒体中心都走这里取图，
+    /// 一张封面在任何地方都只有一份解码结果。
+    static func loadImage(for url: URL?) async -> NSImage? {
+        guard let url else { return nil }
+        // 快路径：指纹已知就直接查缓存，不进后台任务、不碰磁盘。
+        if let key = urlKeys.key(for: url), let cached = cache.object(forKey: key) { return cached }
+        // 传 cost 才能让 totalCostLimit 生效：downsample 产物无 alpha（3 字节/像素），
+        // 兜底原图按实际像素 × 4 记账，特大图会很快被 LRU 挤掉。
+        // cost 为 0 表示命中了别的 URL 已经解好的同内容图，不用再存。
+        let decoded: (image: NSImage, key: NSString, cost: Int)? =
+            await Task.detached(priority: .userInitiated) { () -> (NSImage, NSString, Int)? in
+                let key = (Self.fingerprint(for: url) ?? "u:\(url.absoluteString)") as NSString
+                // 指纹算完再查一次：同一张图可能已被别的 URL 解过，直接复用那一份。
+                if let cached = Self.cache.object(forKey: key) { return (cached, key, 0) }
+                if let image = Self.downsample(url: url) {
+                    return (image, key, Int(image.size.width) * Int(image.size.height) * 3)
+                }
+                guard let image = NSImage(contentsOf: url) else { return nil }
+                let rep = image.representations.first
+                let width = rep?.pixelsWide ?? max(Int(image.size.width), 1)
+                let height = rep?.pixelsHigh ?? max(Int(image.size.height), 1)
+                return (image, key, width * height * 4)
+            }.value
+        guard let decoded else { return nil }
+        urlKeys.set(decoded.key, for: url)
+        if decoded.cost > 0 { cache.setObject(decoded.image, forKey: decoded.key, cost: decoded.cost) }
+        return decoded.image
+    }
 
     let url: URL?
     /// 显示边长（pt），只管布局；解码尺寸固定，不进缓存键。
@@ -28,37 +121,6 @@ struct KongshanCover: View {
     var cornerRadius: CGFloat = 6
 
     @State private var image: NSImage?
-
-    /// 同步取已解码的缓存图。飞行层用它复用卡片刚加载的那张，避免飞行途中才
-    /// 异步解码——那正是「第一次点没图、第二次点才有」的原因。键只有 URL，
-    /// 和卡片加载的必然是同一份。
-    static func cachedImage(for url: URL?) -> NSImage? {
-        guard let url else { return nil }
-        return cache.object(forKey: url.absoluteString as NSString)
-    }
-
-    /// 与视图共用同一份 NSCache：状态栏、Mini 卡、系统媒体中心都走这里取图，
-    /// 一张封面在任何地方都只有一份解码结果。
-    static func loadImage(for url: URL?) async -> NSImage? {
-        guard let url else { return nil }
-        let key = url.absoluteString as NSString
-        if let cached = cache.object(forKey: key) { return cached }
-        // 传 cost 才能让 totalCostLimit 生效：downsample 产物无 alpha（3 字节/像素），
-        // 兜底原图按实际像素 × 4 记账，特大图会很快被 LRU 挤掉。
-        let decoded: (image: NSImage, cost: Int)? = await Task.detached(priority: .userInitiated) { () -> (NSImage, Int)? in
-            if let image = Self.downsample(url: url) {
-                return (image, Int(image.size.width) * Int(image.size.height) * 3)
-            }
-            guard let image = NSImage(contentsOf: url) else { return nil }
-            let rep = image.representations.first
-            let width = rep?.pixelsWide ?? max(Int(image.size.width), 1)
-            let height = rep?.pixelsHigh ?? max(Int(image.size.height), 1)
-            return (image, width * height * 4)
-        }.value
-        guard let decoded else { return nil }
-        cache.setObject(decoded.image, forKey: key, cost: decoded.cost)
-        return decoded.image
-    }
 
     var body: some View {
         ZStack {
