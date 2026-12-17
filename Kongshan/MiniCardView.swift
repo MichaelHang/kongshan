@@ -198,6 +198,12 @@ final class MiniCardWindowController {
         panel.level = value ? .floating : .normal
     }
 
+    /// 设置窗口打开期间锁住 Mini 卡片：不接收鼠标（点击穿过到下面的窗口），
+    /// 焦点留在设置里，也不会误触播放/展开。
+    func setMouseBlocked(_ blocked: Bool) {
+        panel.ignoresMouseEvents = blocked
+    }
+
     func hide() {
         panel.orderOut(nil)
         // 隐藏后摘掉进度线，卡片不再跟着 tick 刷新。

@@ -49,6 +49,8 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
     private weak var mainWindow: NSWindow?
     /// Mini 模式标记：此时 Dock 点击不应让 SwiftUI 的 WindowGroup 复活主窗口。
     private var isMiniMode = false
+    /// 当前开着的设置窗口（关掉后清空）。打开期间主窗口不接收鼠标、焦点也不放过去。
+    private weak var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         model.start()
@@ -70,6 +72,59 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.configureMenus()
         }
+        // Settings scene 的窗口标题由系统按「App 名 + 设置」拼出来（空山设置），
+        // 场景声明里改不了，只能在窗口出现后覆写；同时设置打开期间要把焦点留在设置里。
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+    }
+
+    @objc private func windowDidBecomeKey(_ note: Notification) {
+        guard let window = note.object as? NSWindow else { return }
+        if normalizeSettingsTitle(window) {
+            // 设置打开：主窗口和 Mini 卡片都不接收鼠标。点它们既不会误触播放/选歌，
+            // 焦点也过不去，要回主页面得先把设置关掉。
+            settingsWindow = window
+            resolveMainWindow()?.ignoresMouseEvents = true
+            miniPanel?.setMouseBlocked(true)
+            return
+        }
+        // 主窗口在设置开着时抢到焦点（Dock、窗口菜单等路径）：立刻还给设置。
+        // 它也可能是设置打开之后才被创建的，这里补一次鼠标拦截。
+        if let settings = settingsWindow, settings.isVisible, window !== settings {
+            resolveMainWindow()?.ignoresMouseEvents = true
+            miniPanel?.setMouseBlocked(true)
+            settings.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc private func windowWillClose(_ note: Notification) {
+        guard let window = note.object as? NSWindow, window === settingsWindow else { return }
+        settingsWindow = nil
+        resolveMainWindow()?.ignoresMouseEvents = false
+        miniPanel?.setMouseBlocked(false)
+    }
+
+    /// 把设置窗口标题从系统拼的「空山设置 / Kongshan Settings」改成「设置」。
+    /// 按标题特征识别（比主窗口窄、不是 NSPanel），幂等：改完再触发也仍是「设置」。
+    /// 返回是否命中设置窗口，命中才需要处理焦点。
+    @discardableResult
+    private func normalizeSettingsTitle(_ window: NSWindow) -> Bool {
+        guard !(window is NSPanel), window.frame.width < 1000 else { return false }
+        let title = window.title
+        guard title.contains("设置") || title.contains("Settings") || title.contains("Preferences") else { return false }
+        let wanted = L("设置")
+        if window.title != wanted { window.title = wanted }
+        return true
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -140,6 +195,9 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
             }
         }
         localize(mainMenu)
+
+        // 语言热切换后设置窗口标题也要跟着走（窗口可能已经开着）。
+        for window in NSApp.windows { normalizeSettingsTitle(window) }
     }
 
     /// 把 App 与主窗口带到前台。Mini 模式下主窗口本就隐藏，置前也无害。
@@ -194,8 +252,13 @@ final class KongshanDelegate: NSObject, NSApplicationDelegate {
     private func showMiniCard() {
         isMiniMode = true
         mainWindow = resolveMainWindow()  // 隐藏前先记下来
-        for window in NSApp.windows where !(window is NSPanel) { window.orderOut(nil) }
+        // 设置开着时不能把它一起收掉：焦点要留在设置里，等用户关掉设置再回到 Mini。
+        for window in NSApp.windows where !(window is NSPanel) && window !== settingsWindow {
+            window.orderOut(nil)
+        }
         miniPanel?.show()
+        // 刚显示出来的 Mini 卡片同样要锁住，否则设置期间点它又能抢走焦点。
+        if settingsWindow != nil { miniPanel?.setMouseBlocked(true) }
     }
 }
 

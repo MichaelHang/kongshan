@@ -2,8 +2,8 @@ import AppKit
 import KongshanCore
 import SwiftUI
 
-/// 设置面板（⌘,）。只放真正需要入口的几件事：导入音乐、曲库文件夹、单独文件、语言、
-/// Mini 窗口置顶。其余偏好沿用默认值，不在这里堆选项。
+/// 设置面板（⌘,）。只放真正需要入口的几件事：音乐（导入入口 + 曲库文件夹 +
+/// 单独文件合成一张卡片）、语言、Mini 窗口置顶。其余偏好沿用默认值，不在这里堆选项。
 ///
 /// 文案一律走 `L()` 而不是 SwiftUI 的 `LocalizedStringKey`：后者只查 main bundle，
 /// 不会跟随 `Localization` 的运行时切换，热切换语言就对不上。
@@ -11,12 +11,12 @@ struct SettingsView: View {
     @ObservedObject var model: KongshanModel
     @State private var folderToRemove: URL?
     @State private var fileToRemove: URL?
+    @State private var importHovering = false
+    @State private var importTargeted = false
 
     var body: some View {
         Form {
-            importSection
-            librarySection
-            filesSection
+            musicSection
             languageSection
             miniSection
         }
@@ -48,35 +48,30 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 导入
+    // MARK: - 音乐（导入 + 曲库 + 文件）
 
-    private var importSection: some View {
+    /// 导入入口、曲库文件夹、单独文件合成一张卡片：三者本来就是一件事的三面——
+    /// 「怎么放进来」「整夹放进了哪」「单首放进了哪」。拆成三个 Section 时要跨卡片
+    /// 对照，合在一起一眼看清，也省掉两段 Section header 的高度。
+    ///
+    /// 分组之间不插 `Divider()`：分组表单本来就逐行画分隔线，`Divider()` 自己还会
+    /// 独占一行，结果是「线 + 空白行 + 线」，看着像两条没内容的行。分组靠小标题的
+    /// 上边距来区分。
+    private var musicSection: some View {
         Section {
-            HStack {
-                Spacer()
-                Button { model.promptImport() } label: {
-                    Label(L("添加音乐…"), systemImage: "plus")
+            importRow
+
+            groupHeader(L("曲库"), trailing: {
+                Button { Task { await model.rescan() } } label: {
+                    Label(L("重新扫描"), systemImage: "arrow.clockwise")
                 }
-                .disabled(model.isScanning)
-                Spacer()
-            }
-            .padding(.vertical, 2)
-        } header: {
-            Text(L("导入音乐"))
-        } footer: {
-            Text(L("可选择音乐文件或文件夹；单曲进入「文件」，文件夹里的歌曲归入「曲库」。"))
-        }
-    }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(model.isScanning || model.folders.isEmpty)
+            })
 
-    // MARK: - 曲库
-
-    private var librarySection: some View {
-        Section {
             if model.folders.isEmpty {
-                Text(L("还没有导入文件夹"))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 12)
+                emptyHint(L("还没有导入文件夹"))
             } else {
                 ForEach(model.folders, id: \.self) { folder in
                     FolderRow(
@@ -86,32 +81,119 @@ struct SettingsView: View {
                     )
                 }
             }
-            Button { Task { await model.rescan() } } label: {
-                Label(L("重新扫描"), systemImage: "arrow.clockwise")
-            }
-            .disabled(model.isScanning || model.folders.isEmpty)
-        } header: {
-            Text(L("曲库"))
-        }
-    }
 
-    // MARK: - 文件管理
+            groupHeader(L("文件"))
 
-    private var filesSection: some View {
-        Section {
             if model.managedFiles.isEmpty {
-                Text(L("没有单独导入的文件"))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 12)
+                emptyHint(L("没有单独导入的文件"))
             } else {
                 ForEach(model.managedFiles, id: \.self) { file in
                     FileRow(url: file, onRemove: { fileToRemove = file })
                 }
             }
-        } header: {
-            Text(L("文件"))
         }
+    }
+
+    /// 卡片顶部那一行：可点、可落放的导入入口，标题自带「导入音乐」。
+    /// 左边说明怎么放、放到哪，右边给一个明确的「选择…」；拖进来时整块亮起虚线框。
+    /// 点击、拖放、⌘O 走同一个导入路径。
+    private var importRow: some View {
+        Button {
+            // 不用 .disabled：它会把整块连同拖放一起失活，扫描期间拖进来的
+            // 文件就丢了。这里只在点击时挡住，拖放仍走 importDropped 排队。
+            guard !model.isScanning else { return }
+            model.promptImport()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Color(hex: "#E9A56B"))
+                    .frame(width: 32, height: 32)
+                    .background(
+                        Color(hex: "#E9A56B").opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("导入音乐"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(model.isScanning ? L("正在导入…") : L("拖入文件或文件夹，或按 ⌘O"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                if model.isScanning {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Text(L("选择…"))
+                        .font(.callout)
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.leading, 4)
+            // 右侧多给一点：分组表单的行内边距本来就小，「选择…」贴边会显得挤。
+            .padding(.trailing, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(importTargeted ? 0.10 : (importHovering ? 0.06 : 0)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    Color(hex: "#E9A56B"),
+                    style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+                )
+                .opacity(importTargeted ? 1 : 0)
+        )
+        .animation(.easeOut(duration: 0.12), value: importHovering)
+        .animation(.easeOut(duration: 0.12), value: importTargeted)
+        .onHover { importHovering = $0 }
+        .dropDestination(for: URL.self) { urls, _ in
+            model.importDropped(urls)
+            return !urls.isEmpty
+        } isTargeted: { importTargeted = $0 }
+    }
+
+    /// 卡片内的分组小标题：比 Section header 轻一档，贴在内容上面，
+    /// 右侧可以挂一个轻量操作（重新扫描就挂在这里）。
+    private func groupHeader(_ title: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+        }
+        .padding(.top, 6)
+    }
+
+    private func groupHeader<Trailing: View>(
+        _ title: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.top, 6)
+    }
+
+    private func emptyHint(_ text: String) -> some View {
+        Text(text)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.vertical, 10)
     }
 
     // MARK: - 语言

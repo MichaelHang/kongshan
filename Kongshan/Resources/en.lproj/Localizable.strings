@@ -23,7 +23,6 @@
 "单曲循环 · 点击切随机播放" = "Repeat One · click for Shuffle";
 "取消" = "Cancel";
 "取消静音" = "Unmute";
-"可选择音乐文件或文件夹；单曲进入「文件」，文件夹里的歌曲归入「曲库」。" = "Choose music files or a folder. Individual tracks go to “Files”; songs in a folder go to “Library”.";
 "唱片架" = "Record Shelf";
 "唱片架是空的，先导入音乐" = "The shelf is empty — import some music first";
 "唱片架（⌘K）" = "Record shelf (⌘K)";
@@ -70,6 +69,7 @@
 "歌曲 %d" = "%d songs";
 "正在准备《%@》…" = "Preparing “%@”…";
 "正在准备歌曲，请稍后再清理缓存。" = "A song is being prepared. Try clearing the cache later.";
+"正在导入…" = "Importing…";
 "正在播放" = "Now Playing";
 "没有加载音频文件" = "No audio file loaded";
 "没有匹配的专辑" = "No matching albums";
@@ -81,7 +81,6 @@
 "没有唱片" = "No record";
 "浅色" = "Light";
 "深色" = "Dark";
-"添加音乐…" = "Add Music…";
 "点唱片选歌" = "Click the record to pick a song";
 "点按呼出唱片架（⌘K）" = "Click to open the shelf (⌘K)";
 "移除" = "Remove";
@@ -102,6 +101,7 @@
 "选一张专辑，进入曲目" = "Pick an album to see its tracks";
 "选一张唱片" = "Pick a record";
 "选一张唱片，让音乐继续" = "Pick a record to keep the music going";
+"选择…" = "Choose…";
 "选择音乐文件或包含音乐的文件夹" = "Choose music files or a folder that contains music";
 "重新扫描" = "Rescan";
 "随机播放 · 点击切列表循环" = "Shuffle · click for Repeat All";
