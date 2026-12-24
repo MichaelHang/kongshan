@@ -9,6 +9,10 @@ A native macOS player built for **listening to local music, quietly**.
 > No discovery feed, no recommendations, no account, no network calls.
 > Import a local folder, pick a record from the shelf, and let the music do the rest.
 
+| Main window | Record shelf |
+| --- | --- |
+| ![Main window](docs/screenshot-main.png) | ![Record shelf](docs/screenshot-shelf.png) |
+
 ---
 
 ## Why Kongshan
