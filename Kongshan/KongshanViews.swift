@@ -277,7 +277,12 @@ struct KongshanProgress: View {
 
     var body: some View {
         GeometryReader { geo in
-            let progress = dragRatio ?? shownProgress
+            // 显式标注 CGFloat + 显式转换：`??` 有两个重载（T? ?? T -> T 与
+            // T? ?? T? -> T?），dragRatio 是 CGFloat?、shownProgress 是 Double，
+            // 靠隐式转换时两个都成立，选哪个由编译器版本决定——本机 Xcode 27 选前者，
+            // runner 上 Xcode 16.4 选后者，progress 变成 CGFloat?，下面
+            // geo.size.width * progress 直接编译失败。写死结果类型就没有歧义。
+            let progress: CGFloat = dragRatio ?? CGFloat(shownProgress)
             ZStack(alignment: .leading) {
                 Capsule().fill(KongshanTheme.track).frame(height: 3)
                 Capsule().fill(KongshanTheme.amber).frame(width: geo.size.width * progress, height: 3)
