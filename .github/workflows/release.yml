@@ -20,7 +20,12 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Intel 池（4 核 / 14GB），不是 arm64 池（macos-15，3 核 M1 / 7GB）。
+    # macos-15 属于被限流的 arm64 池，v0.8.3 三次尝试都在排队 15 分钟后被取消
+    # （"The job was not acquired by Runner of type hosted"），一步都没跑到。
+    # archive 本来就同时编 arm64 + x86_64 出 universal，Intel 机器交叉编 arm64
+    # 没问题，产物不变。
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
